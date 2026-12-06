@@ -728,6 +728,56 @@ local function GuideSpot(id)
 	end
 end
 
+
+-- A pickup or turn-in NPC with the guide's directions for it: its tips, a spot to pass first, and its spot when
+-- QuestieDB has none. kind = "accept" | "turnin".
+local function WithGuide(g, id, kind)
+	local s = ns.GUIDE and ns.GUIDE[id] and ns.GUIDE[id][kind]
+	if not s then
+		return g
+	end
+	local map = MapByName(s.map)
+	if not g.map and g.why ~= "item" and g.why ~= "inside" and map then
+		g.map, g.x, g.y, g.why = map, s.x / 100, s.y / 100, nil
+	end
+	if s.tips and s.tips[1] then
+		g.tips = s.tips
+	end
+	if s.via and g.map then
+		local vm = MapByName(s.via.map)
+		local here = ns.Here()
+		local near = here and Dist2(here, g) < 0.015 ^ 2
+		if vm and not near then
+			g.via = { map = vm, x = s.via.x / 100, y = s.via.y / 100, text = s.via.text, tip = s.via.tip }
+		end
+	end
+	return g
+end
+
+local baseGiver = ns.Giver
+function ns.Giver(id)
+	return WithGuide(baseGiver(id), id, "accept")
+end
+
+-- Ready to hand in: the client says so, or every objective line is done, or the quest has nothing to do at all
+-- ("Locate Magister Kirandis": no objectives, and Forever's client doesn't call it complete).
+local function ReadyToHandIn(id)
+	if C_QuestLog.IsComplete and C_QuestLog.IsComplete(id) then
+		return true
+	end
+	local lines = GameObjectives(id)
+	if lines[1] then
+		for _, line in ipairs(lines) do
+			if not line.finished then
+				return false
+			end
+		end
+		return true
+	end
+	local guided = ns.GUIDE and ns.GUIDE[id] and ns.GUIDE[id][1]
+	return not guided and #Objectives(id) == 0
+end
+ns.ReadyToHandIn = ReadyToHandIn
 -- Every known spot of the NPCs and objects a quest is handed in to.
 local function TurnInSpots(id)
 	local fin = Table(Q(id, "finishedBy")) or {}
@@ -776,9 +826,9 @@ end
 -- (for Forever's own quests the game often marks the turn-in while objectives are open, which sent the
 -- route to the giver of the next step). nil when no objective spot is known.
 function ns.Next(id)
-	local complete = C_QuestLog.IsComplete and C_QuestLog.IsComplete(id) or false
+	local complete = ReadyToHandIn(id)
 	if complete then
-		local g = Locate(Q(id, "finishedBy"))
+		local g = WithGuide(Locate(Q(id, "finishedBy")), id, "turnin")
 		if g.map then
 			g.complete = true
 			return g
@@ -915,7 +965,7 @@ function ns.Plan(dungeons, skip)
 					local key = g.npc and ("n" .. g.npc) or string.format("%d:%.3f:%.3f", g.map, g.x, g.y)
 					local stop = byGiver[key]
 					if not stop then
-						stop = { map = g.map, x = g.x, y = g.y, npc = g.npc, giver = g.name, quests = {} }
+						stop = { map = g.map, x = g.x, y = g.y, npc = g.npc, giver = g.name, quests = {}, tips = g.tips, via = g.via }
 						-- the next step of a chain goes first, like the steps already in the log
 						stop.chain = st.status == "chain" or nil
 						byGiver[key] = stop
@@ -1056,7 +1106,7 @@ local function Signature(chain)
 			end
 		end
 		local g = GuideSpot(id)
-		parts[#parts + 1] = string.format("%d:%s:%d:%d:%s", id, tostring(C_QuestLog.IsComplete and C_QuestLog.IsComplete(id)), done, held, g and g.name or "")
+		parts[#parts + 1] = string.format("%d:%s:%d:%d:%s", id, tostring(ReadyToHandIn(id)), done, held, g and g.name or "")
 	end
 	table.sort(parts)
 	return table.concat(parts, ",")

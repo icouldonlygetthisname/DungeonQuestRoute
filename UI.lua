@@ -22,7 +22,7 @@ local function Skip()
 end
 
 local function GiverText(g)
-	return g.map and ("from " .. g.name)
+	return g.map and ("from " .. g.name .. (g.tips and g.tips[1] and (" - " .. g.tips[1]) or ""))
 		or g.why == "item" and ("starts from " .. g.name)
 		or g.why == "inside" and ("inside the dungeon: " .. g.name)
 		or ("no known spot: " .. g.name)
@@ -41,7 +41,7 @@ local function StatusText(id, st)
 	elseif st.status == "chainlog" then
 		local n = ns.Next(st.step)
 		tail = "finish " .. (Q(st.step, "name") or st.step)
-			.. (n and (n.complete and (" - turn in" .. (n.npc and (" at " .. n.name) or ""))
+			.. (n and (n.complete and (" - turn in" .. (n.npc and (" at " .. n.name) or "") .. (n.tips and n.tips[1] and (" - " .. n.tips[1]) or ""))
 				or (" - objective" .. (n.objective and (": " .. n.name .. (n.via and (" (" .. n.via.text .. ")") or "") .. (n.tips and n.tips[1] and (" - " .. n.tips[1]) or "")) or " (game marker)"))) or " - objective location unknown, check the quest log")
 	elseif st.status == "inlog" then
 		tail = "in log"
@@ -148,6 +148,17 @@ local function ShowQuests()
 				end
 				r.tipLines[#r.tipLines + 1] = n.name
 				for _, t in ipairs(n.tips or {}) do
+					r.tipLines[#r.tipLines + 1] = t
+				end
+			end
+		elseif row.st.pickup then
+			local g = ns.Giver(row.st.pickup)
+			if g.tips or g.via then
+				r.tipLines = { g.name }
+				if g.via then
+					r.tipLines[#r.tipLines + 1] = "First: " .. g.via.text .. (g.via.tip and (" - " .. g.via.tip) or "")
+				end
+				for _, t in ipairs(g.tips or {}) do
 					r.tipLines[#r.tipLines + 1] = t
 				end
 			end

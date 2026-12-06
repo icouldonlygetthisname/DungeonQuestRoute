@@ -19,15 +19,15 @@ for _, f in ipairs(files) do
   local fh = io.open(dir .. "/" .. f)
   if fh then
     local seenHere = {}
-    local step, last, via
-    local function flush() step, last, via = {}, nil, nil end
+    local step, last, via, stepTips
+    local function flush() step, last, via, stepTips = {}, nil, nil, {} end
     flush()
     for raw in fh:lines() do
       local line = trim(raw)
       if line == "step" then flush()
       elseif line:match("^|tip ") then
         local tip = clean(line:sub(6))
-        if last then last.tips[#last.tips + 1] = tip elseif via then via.tip = tip end
+        if last then last.tips[#last.tips + 1] = tip elseif via then via.tip = tip else stepTips[#stepTips + 1] = tip end
       elseif line:match("^|mapmarker ") then
         local map, x, y = line:match("^|mapmarker ([^|]-)%s+([%d%.]+),%s*([%d%.]+)")
         if last and map then last.markers[#last.markers + 1] = { map = map:gsub("/%d+$", ""), x = tonumber(x), y = tonumber(y) } end
@@ -37,7 +37,21 @@ for _, f in ipairs(files) do
         id, n = tonumber(id), tonumber(n)
         local g = goto_(line)
         local act = clean(line:match("^([^|]*)") or "")
-        if id and want[id] and not act:match("^accept ") and not act:match("^turnin ") then
+        local kind, qid = line:match("^(%a+) [^#|]-##(%d+)")
+        qid = tonumber(qid)
+        if kind == "accept" or kind == "turnin" then
+          -- the NPC to take a quest from or hand it to: the step's tips so far, and later ones, are its directions
+          last = nil
+          if qid and want[qid] and g then
+            if not data[qid] then data[qid] = {} order[#order + 1] = qid end
+            if not data[qid][kind] then
+              local tips = {}
+              for _, t in ipairs(stepTips) do tips[#tips + 1] = t end
+              data[qid][kind] = { act = act, map = g.map, x = g.x, y = g.y, tips = tips, markers = {}, via = via }
+              last = data[qid][kind]
+            end
+          end
+        elseif id and want[id] and not act:match("^accept ") and not act:match("^turnin ") then
           local count, item = line:match("^collect (%d*)%s*.-##(%d+)")
           local goal = { n = n, act = act, map = g and g.map, x = g and g.x, y = g and g.y,
             item = tonumber(item), count = tonumber(count) or (item and 1) or nil, tips = {}, markers = {}, via = via }
@@ -77,7 +91,7 @@ local function pt(t) return string.format("map=%q,x=%s,y=%s", t.map, t.x, t.y) e
 local count = 0
 for _, id in ipairs(order) do
   local steps = data[id]
-  o:write(string.format("[%d]={ -- %s\n", id, steps.src))
+  o:write(string.format("[%d]={ -- %s\n", id, steps.src or "accept/turn-in only"))
   for _, s in ipairs(steps) do
     count = count + 1
     local parts = {}
@@ -89,6 +103,15 @@ for _, id in ipairs(order) do
     if #s.markers > 0 then local q = {} for _, t in ipairs(s.markers) do q[#q + 1] = "{" .. pt(t) .. "}" end parts[#parts + 1] = "markers={" .. table.concat(q, ",") .. "}" end
     if s.via then parts[#parts + 1] = string.format("via={%s,text=%q%s}", pt(s.via), s.via.text, s.via.tip and string.format(",tip=%q", s.via.tip) or "") end
     o:write("\t{" .. table.concat(parts, ",") .. "},\n")
+  end
+  for _, kind in ipairs({ "accept", "turnin" }) do
+    local s = steps[kind]
+    if s then
+      local parts = { string.format("act=%q", s.act), pt(s) }
+      if #s.tips > 0 then local q = {} for _, t in ipairs(s.tips) do q[#q + 1] = string.format("%q", t) end parts[#parts + 1] = "tips={" .. table.concat(q, ",") .. "}" end
+      if s.via then parts[#parts + 1] = string.format("via={%s,text=%q%s}", pt(s.via), s.via.text, s.via.tip and string.format(",tip=%q", s.via.tip) or "") end
+      o:write("\t" .. kind .. "={" .. table.concat(parts, ",") .. "},\n")
+    end
   end
   o:write("},\n")
 end
