@@ -213,7 +213,14 @@ local function RefreshLog()
 end
 ns.RefreshLog = RefreshLog
 
+-- Quests handed in this session: the completed flag can lag QUEST_TURNED_IN, and the re-plan runs right after it.
+local turnedIn = {}
+ns.turnedIn = turnedIn
+
 local function Done(id)
+	if turnedIn[id] then
+		return true
+	end
 	if C_QuestLog and C_QuestLog.IsQuestFlaggedCompleted then
 		return C_QuestLog.IsQuestFlaggedCompleted(id)
 	end
@@ -763,6 +770,8 @@ function ns.Plan(dungeons, skip)
 					local stop = byGiver[key]
 					if not stop then
 						stop = { map = g.map, x = g.x, y = g.y, npc = g.npc, giver = g.name, quests = {} }
+						-- the next step of a chain goes first, like the steps already in the log
+						stop.chain = st.status == "chain" or nil
 						byGiver[key] = stop
 						stops[#stops + 1] = stop
 					end
@@ -881,21 +890,33 @@ local function Replan()
 	if not a1 or pending then
 		return
 	end
-	local api = SPF()
-	local ok, current = false, nil
-	if api and api.CurrentStop then
-		ok, current = pcall(api.CurrentStop, OWNER)
-	end
-	if not ok or type(current) ~= "number" then
-		ns.active = nil -- the route ended or someone else owns the journey now
-		return
-	end
 	pending = true
-	C_Timer.After(1, function()
+	-- Wait a moment: a guide (RestedXP) that Shortest Path follows moves to its next step on the same hand-in
+	-- and replaces this route. Decide once that has happened.
+	C_Timer.After(1.5, function()
 		pending = nil
-		if ns.active == a1 and not InCombatLockdown() then
-			ns.Route(a1.dungeons, a1.withEntrance, a1.skip, true)
+		if ns.active ~= a1 or InCombatLockdown() then
+			return
 		end
+		local api = SPF()
+		local ok, current = false, nil
+		if api and api.CurrentStop then
+			ok, current = pcall(api.CurrentStop, OWNER)
+		end
+		if not (ok and type(current) == "number") then
+			-- Ours no longer: take it back only when it just ended because of this hand-in (a guide replaced it,
+			-- or its last stop was reached). The player clearing it, or an older ending, means leave it be.
+			local reason, at
+			if api and api.Ended then
+				ok, reason, at = pcall(api.Ended, OWNER)
+			end
+			local recent = ok and type(at) == "number" and GetTime() - at < 10
+			if not (recent and (reason == "replaced" or reason == "arrived")) then
+				ns.active = nil
+				return
+			end
+		end
+		ns.Route(a1.dungeons, a1.withEntrance, a1.skip, true)
 	end)
 end
 
@@ -904,6 +925,9 @@ replan:RegisterEvent("QUEST_TURNED_IN")
 replan:RegisterEvent("QUEST_ACCEPTED")
 replan:RegisterEvent("QUEST_LOG_UPDATE")
 replan:SetScript("OnEvent", function(_, event, a, b)
+	if event == "QUEST_TURNED_IN" and type(a) == "number" then
+		turnedIn[a] = true
+	end
 	local a1 = ns.active
 	if not a1 then
 		return
