@@ -748,7 +748,7 @@ function ns.Plan(dungeons, skip)
 					local stop = byGiver[key]
 					if not stop then
 						stop = {
-							map = n.map, x = n.x, y = n.y, npc = n.npc, quests = {}, chain = true,
+							map = n.map, x = n.x, y = n.y, npc = n.npc, quests = {}, chain = true, hold = true, questID = not n.complete and st.step or nil,
 							giver = n.objective and (qname .. ": " .. n.name) or n.npc and n.name or (qname .. (n.complete and " (turn in)" or "")),
 						}
 						byGiver[key] = stop
@@ -825,7 +825,12 @@ function ns.Route(dungeons, withEntrance, skip, quiet)
 			x = s.x,
 			y = s.y,
 			npc = s.npc,
-			kind = "pickup",
+			kind = s.hold and (s.questID and "objective" or "turnin") or "pickup",
+			-- a chain stop stays current until the addon re-plans it (objective done, quest handed in): reaching it
+			-- is not finishing it
+			hold = s.hold,
+			radius = s.hold and 40 or nil,
+			questID = s.questID,
 			title = s.giver,
 			tooltip = table.concat(s.quests, "\n"),
 		}
@@ -848,6 +853,11 @@ function ns.Route(dungeons, withEntrance, skip, quiet)
 		if #out == 0 then
 			return
 		end
+	end
+	-- Start afresh: re-sending a route of the same length makes Shortest Path keep its own stop number, so a
+	-- changed earlier stop would be skipped (it stayed on stop 2 after stop 1 moved to the Pylon Shard).
+	if api.CurrentStop and type(select(2, pcall(api.CurrentStop, OWNER))) == "number" and api.Cancel then
+		pcall(api.Cancel, OWNER)
 	end
 	local ok, started = pcall(api.NavigateRoute, OWNER, out)
 	if ok and started then
