@@ -8,3 +8,4 @@
 
 Core.lua
 UI.lua
+AutoQuest.lua

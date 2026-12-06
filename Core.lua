@@ -975,3 +975,44 @@ function ns.Find(text)
 		end
 	end
 end
+
+---------------------------------------------------------------------------------------------------------------------
+-- Quests this addon looks after: every dungeon quest and every quest before it in its chain
+---------------------------------------------------------------------------------------------------------------------
+
+local relevant, relevantNames
+function ns.Relevant(id, title)
+	if ns.state ~= "ready" then
+		return false
+	end
+	if not relevant then
+		relevant, relevantNames = {}, {}
+		local todo = {}
+		for _, d in ipairs(ns.dungeons) do
+			for _, q in ipairs(d.quests) do
+				todo[#todo + 1] = q
+			end
+		end
+		while #todo > 0 do
+			local q = table.remove(todo)
+			if not relevant[q] then
+				relevant[q] = true
+				local name = Q(q, "name")
+				if type(name) == "string" then
+					relevantNames[name] = true
+				end
+				for _, key in ipairs({ "preQuestGroup", "preQuestSingle" }) do
+					for _, pre in ipairs(Table(Q(q, key)) or {}) do
+						if type(pre) == "number" then
+							todo[#todo + 1] = pre
+						end
+					end
+				end
+			end
+		end
+	end
+	if type(id) == "number" and id > 0 then
+		return relevant[id] == true
+	end
+	return type(title) == "string" and relevantNames[title] == true
+end
