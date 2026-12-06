@@ -455,7 +455,8 @@ local function Match(entries, lines)
 		end
 	end
 	for _, e in ipairs(entries) do
-		if not e.line then
+		-- an extra objective ("stand near the rift") is often no line of its own: never give it a stranger's line
+		if not e.line and not e.extra then
 			for i, line in ipairs(lines) do
 				if not used[i] then
 					used[i], e.line = true, line
@@ -546,7 +547,7 @@ local function Objectives(id)
 	-- the order match still lines up; references ({ {"monster", npcID}, {"object", id} }) give spots.
 	for _, row in ipairs(Table(Q(id, "extraObjectives")) or {}) do
 		if Table(row) then
-			local e = { name = row[3], kind = "event", spots = {} }
+			local e = { name = row[3], kind = "event", spots = {}, extra = true }
 			AddPoints(e.spots, row[1])
 			for _, ref in ipairs(Table(row[5]) or {}) do
 				if Table(ref) and type(ref[2]) == "number" then
@@ -563,19 +564,72 @@ local function Objectives(id)
 	return entries
 end
 
--- The nearest place to work on an unfinished objective of a quest in the log. nil when none is known.
+-- Where an objective is first mentioned in the quest text: its full name, else the earliest of its longer words
+-- ("Shen'dralar Pylon" -> "pylon"). Quest text tells the order things must be done in ("Acquire the Mana Sieve
+-- ... use it to collect Ancient Mana Crystals ... empower the pylons"). math.huge when the text never names it.
+local function TextRank(text, e)
+	local best = math.huge
+	local names = { e.name, e.line and e.line.text }
+	for _, name in ipairs(names) do
+		if type(name) == "string" and name ~= "" then
+			local lower = name:lower():gsub(":.*$", ""):gsub("%d+/%d+", "")
+			local at = text:find(lower, 1, true)
+			if at and at < best then
+				best = at
+			end
+			for word in lower:gmatch("[%a']+") do
+				word = word:gsub("s$", "")
+				if #word >= 5 then
+					at = text:find(word, 1, true)
+					if at and at < best then
+						best = at
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+
+-- The place to work on next for a quest in the log: of its unfinished objectives with a known spot, the one the
+-- quest text names first; among those named at the same point (two pylons), the nearest. nil when none is known.
 local function ObjectiveSpot(id)
 	local entries = Objectives(id)
 	Match(entries, GameObjectives(id))
-	local here = ns.Here()
-	local best, bestD
+	-- An extra objective with no line of its own is done once the quest's required items are in the bags
+	-- (Powering the Pylons: the Coalesced Mana Crystals gathered at the rift).
+	local need = Table(Q(id, "requiredSourceItems"))
+	local have = need and need[1] ~= nil
+	for _, item in ipairs(need or {}) do
+		local count = (C_Item and C_Item.GetItemCount and C_Item.GetItemCount(item)) or (GetItemCount and GetItemCount(item)) or 0
+		if count < 1 then
+			have = false
+		end
+	end
 	for _, e in ipairs(entries) do
-		if not (e.line and e.line.finished) then
+		if e.extra and not e.line and have then
+			e.line = { finished = true }
+		end
+	end
+	local lines = Table(Q(id, "objectivesText")) or {}
+	local parts = {}
+	for _, l in ipairs(lines) do
+		if type(l) == "string" then
+			parts[#parts + 1] = l
+		end
+	end
+	local text = table.concat(parts, " "):lower()
+	local here = ns.Here()
+	local best, bestRank, bestD
+	for _, e in ipairs(entries) do
+		if not (e.line and e.line.finished) and e.spots[1] then
+			local rank = TextRank(text, e)
 			for _, s in ipairs(e.spots) do
 				local d = here and Dist2(here, s) or 0
-				if not bestD or d < bestD then
+				if not bestRank or rank < bestRank or (rank == bestRank and d < bestD) then
 					local label = e.line and type(e.line.text) == "string" and e.line.text ~= "" and e.line.text or e.name
-					best, bestD = { name = label or "objective", map = s.map, x = s.x, y = s.y, objective = true }, d
+					best = { name = label or "objective", map = s.map, x = s.x, y = s.y, objective = true }
+					bestRank, bestD = rank, d
 				end
 			end
 		end
