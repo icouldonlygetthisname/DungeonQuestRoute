@@ -42,7 +42,7 @@ local function StatusText(id, st)
 		local n = ns.Next(st.step)
 		tail = "finish " .. (Q(st.step, "name") or st.step)
 			.. (n and (n.complete and (" - turn in" .. (n.npc and (" at " .. n.name) or ""))
-				or (" - objective" .. (n.objective and (": " .. n.name) or " (game marker)"))) or " - objective location unknown, check the quest log")
+				or (" - objective" .. (n.objective and (": " .. n.name .. (n.via and (" (" .. n.via.text .. ")") or "") .. (n.tips and n.tips[1] and (" - " .. n.tips[1]) or "")) or " (game marker)"))) or " - objective location unknown, check the quest log")
 	elseif st.status == "inlog" then
 		tail = "in log"
 	elseif st.status == "done" then
@@ -91,6 +91,21 @@ local function QuestRow(i)
 	r.text:SetPoint("RIGHT", 0, 0)
 	r.text:SetJustifyH("LEFT")
 	r.text:SetWordWrap(false)
+	r:EnableMouse(true)
+	r:SetScript("OnEnter", function(self)
+		if self.tipLines then
+			GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+			for i, l in ipairs(self.tipLines) do
+				if i == 1 then
+					GameTooltip:AddLine(l)
+				else
+					GameTooltip:AddLine(l, 1, 1, 1, true)
+				end
+			end
+			GameTooltip:Show()
+		end
+	end)
+	r:SetScript("OnLeave", GameTooltip_Hide)
 	questRows[i] = r
 	return r
 end
@@ -122,6 +137,21 @@ local function ShowQuests()
 		local r = QuestRow(i)
 		r.id = row.id
 		r.text:SetText(StatusText(row.id, row.st))
+		-- hover: the step's directions in full
+		r.tipLines = nil
+		if row.st.status == "chainlog" then
+			local n = ns.Next(row.st.step)
+			if n then
+				r.tipLines = {}
+				if n.via then
+					r.tipLines[#r.tipLines + 1] = "First: " .. n.via.text .. (n.via.tip and (" - " .. n.via.tip) or "")
+				end
+				r.tipLines[#r.tipLines + 1] = n.name
+				for _, t in ipairs(n.tips or {}) do
+					r.tipLines[#r.tipLines + 1] = t
+				end
+			end
+		end
 		-- a tick box only where there is a giver to route to
 		local g = row.st.pickup and ns.Giver(row.st.pickup)
 			or row.st.status == "chainlog" and ns.Next(row.st.step)

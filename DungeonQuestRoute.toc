@@ -6,6 +6,7 @@
 ## OptionalDeps: QuestieDB, ShortestPathForever
 ## SavedVariables: DungeonQuestRouteDB
 
+Guide.lua
 Core.lua
 UI.lua
 AutoQuest.lua

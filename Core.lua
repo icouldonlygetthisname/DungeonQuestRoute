@@ -417,11 +417,25 @@ local function Dist2(a, b)
 	return 1e3 -- another map: after anything on this one
 end
 
--- The game's objective lines for a quest in the log: { {text, finished}, ... }
+-- The game's objective lines for a quest in the log: { {text, type, finished}, ... }. Forever's client may leave
+-- `finished` out (as it does isComplete in the log), so it is worked out from the counts when missing:
+-- numFulfilled/numRequired, else the "1/1" in the text.
 local function GameObjectives(id)
 	local ok, list = pcall(C_QuestLog.GetQuestObjectives, id)
-	return ok and Table(list) or {}
+	list = ok and Table(list) or {}
+	for _, line in ipairs(list) do
+		if type(line) == "table" and line.finished == nil then
+			local have, need = tonumber(line.numFulfilled), tonumber(line.numRequired)
+			if not (have and need and need > 0) and type(line.text) == "string" then
+				have, need = line.text:match("(%d+)%s*/%s*(%d+)")
+				have, need = tonumber(have), tonumber(need)
+			end
+			line.finished = (have and need and need > 0 and have >= need) or false
+		end
+	end
+	return list
 end
+ns.GameObjectives = GameObjectives
 
 -- Matches QuestieDB's objectives to the game's objective lines, in three passes:
 --   1. a name that only one line contains;
@@ -637,6 +651,83 @@ local function ObjectiveSpot(id)
 	return best
 end
 
+-- Zone name (as the guide data writes it) -> uiMapID, built once from the client's map list.
+local mapByName
+local function MapByName(name)
+	if not mapByName then
+		mapByName = {}
+		for id = 1, 3000 do
+			local info = C_Map.GetMapInfo(id)
+			if info and type(info.name) == "string" then
+				local old = mapByName[info.name]
+				-- prefer a zone map over a continent, dungeon or micro map of the same name
+				if not old or (info.mapType == 3 and old.mapType ~= 3) then
+					mapByName[info.name] = { id = id, mapType = info.mapType }
+				end
+			end
+		end
+	end
+	local hit = mapByName[name]
+	return hit and hit.id
+end
+
+local function ItemCount(item)
+	return (C_Item and C_Item.GetItemCount and C_Item.GetItemCount(item)) or (GetItemCount and GetItemCount(item)) or 0
+end
+
+-- The next step for a quest in the log from the guide data (ns.GUIDE, Zygor): the first step not done yet.
+-- A step with n is done when that quest-log line is; a collect step without n when the bags hold enough, or
+-- a later step is already done (the items are used up by then). nil when there is no guide data or no spot.
+local function GuideSpot(id)
+	local steps = ns.GUIDE and ns.GUIDE[id]
+	if not steps then
+		return nil
+	end
+	local lines = GameObjectives(id)
+	local function done(i)
+		local s = steps[i]
+		if s.n then
+			return lines[s.n] ~= nil and lines[s.n].finished
+		end
+		if s.item and ItemCount(s.item) >= (s.count or 1) then
+			return true
+		end
+		for j = i + 1, #steps do
+			if steps[j].n and lines[steps[j].n] and lines[steps[j].n].finished then
+				return true
+			end
+		end
+		return false
+	end
+	for i, s in ipairs(steps) do
+		if not done(i) then
+			local map = s.map and MapByName(s.map)
+			if not map then
+				return nil
+			end
+			local spot = { name = s.act, map = map, x = s.x / 100, y = s.y / 100, objective = true, tips = s.tips }
+			-- the guide's other spots for this step (several rifts, camps): go to the nearest
+			local here = ns.Here()
+			for _, m in ipairs(s.markers or {}) do
+				local mm = MapByName(m.map)
+				local cand = mm and { map = mm, x = m.x / 100, y = m.y / 100 }
+				if cand and here and Dist2(here, cand) < Dist2(here, spot) then
+					spot.map, spot.x, spot.y = cand.map, cand.x, cand.y
+				end
+			end
+			-- a spot to pass first (stairs up into a building), unless already standing at the goal
+			if s.via then
+				local vm = MapByName(s.via.map)
+				local near = here and Dist2(here, spot) < 0.015 ^ 2
+				if vm and not near then
+					spot.via = { map = vm, x = s.via.x / 100, y = s.via.y / 100, text = s.via.text, tip = s.via.tip }
+				end
+			end
+			return spot
+		end
+	end
+end
+
 -- Every known spot of the NPCs and objects a quest is handed in to.
 local function TurnInSpots(id)
 	local fin = Table(Q(id, "finishedBy")) or {}
@@ -695,7 +786,8 @@ function ns.Next(id)
 		local m = GameMarkers(id)[1]
 		return m and { name = "turn in", map = m.map, x = m.x, y = m.y, complete = true }
 	end
-	local spot = ObjectiveSpot(id)
+	-- the guide's own next step first (right order, landmark tips), else QuestieDB's objective spots
+	local spot = GuideSpot(id) or ObjectiveSpot(id)
 	if spot then
 		return spot
 	end
@@ -802,7 +894,7 @@ function ns.Plan(dungeons, skip)
 					local stop = byGiver[key]
 					if not stop then
 						stop = {
-							map = n.map, x = n.x, y = n.y, npc = n.npc, quests = {}, chain = true, hold = true, questID = not n.complete and st.step or nil,
+							map = n.map, x = n.x, y = n.y, npc = n.npc, quests = {}, chain = true, hold = true, questID = not n.complete and st.step or nil, tips = n.tips, via = n.via,
 							giver = n.objective and (qname .. ": " .. n.name) or n.npc and n.name or (qname .. (n.complete and " (turn in)" or "")),
 						}
 						byGiver[key] = stop
@@ -871,8 +963,23 @@ function ns.Route(dungeons, withEntrance, skip, quiet)
 	end
 	local out = {}
 	for _, s in ipairs(stops) do
-		if #out >= MAX_STOPS then
+		if #out >= MAX_STOPS - 1 then
 			break
+		end
+		-- a spot the guide passes first (stairs up into a building): its own stop, reached on the way
+		if s.via then
+			out[#out + 1] = {
+				map = s.via.map,
+				x = s.via.x,
+				y = s.via.y,
+				kind = "objective",
+				title = s.via.text or "On the way",
+				tooltip = s.via.tip,
+			}
+		end
+		local tooltip = table.concat(s.quests, "\n")
+		if s.tips and s.tips[1] then
+			tooltip = tooltip .. "\n" .. table.concat(s.tips, "\n")
 		end
 		out[#out + 1] = {
 			map = s.map,
@@ -886,7 +993,7 @@ function ns.Route(dungeons, withEntrance, skip, quiet)
 			radius = s.hold and 40 or nil,
 			questID = s.questID,
 			title = s.giver,
-			tooltip = table.concat(s.quests, "\n"),
+			tooltip = tooltip,
 		}
 	end
 	if withEntrance then
@@ -948,7 +1055,8 @@ local function Signature(chain)
 				held = held + 1
 			end
 		end
-		parts[#parts + 1] = string.format("%d:%s:%d:%d", id, tostring(C_QuestLog.IsComplete and C_QuestLog.IsComplete(id)), done, held)
+		local g = GuideSpot(id)
+		parts[#parts + 1] = string.format("%d:%s:%d:%d:%s", id, tostring(C_QuestLog.IsComplete and C_QuestLog.IsComplete(id)), done, held, g and g.name or "")
 	end
 	table.sort(parts)
 	return table.concat(parts, ",")
