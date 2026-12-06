@@ -41,7 +41,8 @@ local function StatusText(id, st)
 	elseif st.status == "chainlog" then
 		local n = ns.Next(st.step)
 		tail = "finish " .. (Q(st.step, "name") or st.step)
-			.. (n and (n.complete and (" - turn in" .. (n.npc and (" at " .. n.name) or "")) or " - objective") or " (no marker)")
+			.. (n and (n.complete and (" - turn in" .. (n.npc and (" at " .. n.name) or ""))
+				or (" - objective" .. (n.objective and (": " .. n.name) or " (game marker)"))) or " (no marker)")
 	elseif st.status == "inlog" then
 		tail = "in log"
 	elseif st.status == "done" then

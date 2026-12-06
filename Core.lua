@@ -403,6 +403,127 @@ local function ValidPoint(map, x, y)
 		and x >= 0 and x <= 1 and y >= 0 and y <= 1
 end
 
+local function Dist2(a, b)
+	if a.map == b.map then
+		return (a.x - b.x) ^ 2 + (a.y - b.y) ^ 2
+	end
+	return 1e3 -- another map: after anything on this one
+end
+
+-- The game's objective lines for a quest in the log: { {text, finished}, ... }
+local function GameObjectives(id)
+	local ok, list = pcall(C_QuestLog.GetQuestObjectives, id)
+	return ok and Table(list) or {}
+end
+
+-- Is the objective named `name` done, by the game's objective lines? nil when no line names it.
+local function Finished(lines, name)
+	if type(name) ~= "string" or name == "" then
+		return nil
+	end
+	local lower = name:lower()
+	for _, line in ipairs(lines) do
+		if type(line.text) == "string" and line.text:lower():find(lower, 1, true) then
+			return line.finished and true or false
+		end
+	end
+end
+
+local function AddSpots(into, entity, giverID, label)
+	for _, s in ipairs(Spots(entity, giverID)) do
+		if s.map then
+			into[#into + 1] = { map = s.map, x = s.x, y = s.y, name = label }
+		end
+	end
+end
+
+local function Named(entity, id)
+	local ok, name = pcall(entity.Get, id, "name")
+	return ok and type(name) == "string" and name or nil
+end
+
+-- The nearest place to work on an unfinished objective of a quest in the log, from QuestieDB:
+-- creatures to kill, objects to use, item drop sources, exploration spots. nil when none is known.
+local function ObjectiveSpot(id)
+	local lines = GameObjectives(id)
+	local spots = {}
+	local obj = Table(Q(id, "objectives")) or {}
+	for _, row in ipairs(Table(obj[1]) or {}) do -- creatures
+		local npc = Table(row) and row[1]
+		local name = npc and Named(lib.Npc, npc)
+		if npc and not Finished(lines, row[2] or name) then
+			AddSpots(spots, lib.Npc, npc, name)
+		end
+	end
+	for _, row in ipairs(Table(obj[2]) or {}) do -- objects
+		local o = Table(row) and row[1]
+		local name = o and Named(lib.Object, o)
+		if o and not Finished(lines, row[2] or name) then
+			AddSpots(spots, lib.Object, o, row[2] or name)
+		end
+	end
+	for _, row in ipairs(Table(obj[3]) or {}) do -- items: where they drop
+		local item = Table(row) and row[1]
+		local name = item and Named(lib.Item, item)
+		if item and not Finished(lines, row[2] or name) then
+			local ok, drops = pcall(lib.Item.GetAll, item, { "npcDrops", "objectDrops" })
+			if ok and drops then
+				for _, npc in ipairs(Table(drops[1]) or {}) do
+					AddSpots(spots, lib.Npc, npc, name)
+				end
+				for _, o in ipairs(Table(drops[2]) or {}) do
+					AddSpots(spots, lib.Object, o, name)
+				end
+			end
+		end
+	end
+	for _, row in ipairs(Table(obj[5]) or {}) do -- kill credit: { {npcIDs}, baseNpc, text }
+		local npcs = Table(row) and Table(row[1])
+		if npcs and not Finished(lines, row[3] or Named(lib.Npc, row[2] or 0)) then
+			for _, npc in ipairs(npcs) do
+				AddSpots(spots, lib.Npc, npc, row[3] or Named(lib.Npc, npc))
+			end
+		end
+	end
+	local trigger = Table(Q(id, "triggerEnd"))
+	if trigger and not Finished(lines, trigger[1]) then
+		for area, points in pairs(Table(trigger[2]) or {}) do
+			local map = type(area) == "number" and MapFor(area)
+			for _, p in ipairs(map and Table(points) or {}) do
+				if type(p[1]) == "number" and type(p[2]) == "number" and p[1] >= 0 and p[2] >= 0 then
+					spots[#spots + 1] = { map = map, x = p[1] / 100, y = p[2] / 100, name = trigger[1] }
+				end
+			end
+		end
+	end
+	for _, row in ipairs(Table(Q(id, "extraObjectives")) or {}) do
+		if Table(row) and Table(row[1]) and not Finished(lines, row[3]) then
+			for area, points in pairs(row[1]) do
+				local map = type(area) == "number" and MapFor(area)
+				for _, p in ipairs(map and Table(points) or {}) do
+					if type(p[1]) == "number" and type(p[2]) == "number" and p[1] >= 0 and p[2] >= 0 then
+						spots[#spots + 1] = { map = map, x = p[1] / 100, y = p[2] / 100, name = row[3] }
+					end
+				end
+			end
+		end
+	end
+	if not spots[1] then
+		return nil
+	end
+	local here = ns.Here()
+	local best, bestD = spots[1], math.huge
+	if here then
+		for _, s in ipairs(spots) do
+			local d = Dist2(here, s)
+			if d < bestD then
+				best, bestD = s, d
+			end
+		end
+	end
+	return { name = best.name or "objective", map = best.map, x = best.x, y = best.y, objective = true }
+end
+
 function ns.Next(id)
 	local complete = C_QuestLog.IsComplete and C_QuestLog.IsComplete(id) or false
 	if complete then
@@ -410,6 +531,12 @@ function ns.Next(id)
 		if g.map then
 			g.complete = true
 			return g
+		end
+	else
+		-- QuestieDB's objective spots first: the game's own marker for these quests often points at the turn-in
+		local spot = ObjectiveSpot(id)
+		if spot then
+			return spot
 		end
 	end
 	-- the game's own markers: next waypoint, else an objective (or turn-in) POI on the quest's map
@@ -473,6 +600,7 @@ local function Here()
 		return { map = map, x = x, y = y }
 	end
 end
+ns.Here = Here
 
 -- Nearest next stop, from where the player stands.
 local function Order(api, stops, from)
@@ -519,7 +647,7 @@ function ns.Plan(dungeons, skip)
 					if not stop then
 						stop = {
 							map = n.map, x = n.x, y = n.y, npc = n.npc, quests = {},
-							giver = n.npc and n.name or (qname .. (n.complete and " (turn in)" or "")),
+							giver = n.objective and (qname .. ": " .. n.name) or n.npc and n.name or (qname .. (n.complete and " (turn in)" or "")),
 						}
 						byGiver[key] = stop
 						stops[#stops + 1] = stop
@@ -623,30 +751,70 @@ function ns.Route(dungeons, withEntrance, skip, quiet)
 	end
 end
 
--- Handing in a chain step (or taking a new one) changes what comes next: plan the route again while it's ours.
+-- What the chain steps in the log look like now: changes when an objective or a whole step gets done.
+local function Signature(chain)
+	local parts = {}
+	for id in pairs(chain) do
+		local done = 0
+		for _, line in ipairs(GameObjectives(id)) do
+			if line.finished then
+				done = done + 1
+			end
+		end
+		parts[#parts + 1] = string.format("%d:%s:%d", id, tostring(C_QuestLog.IsComplete and C_QuestLog.IsComplete(id)), done)
+	end
+	table.sort(parts)
+	return table.concat(parts, ",")
+end
+
+-- Plan the route again while it's ours: after a chain step is handed in or taken, or one of its objectives is done.
+local pending
+local function Replan()
+	local a1 = ns.active
+	if not a1 or pending then
+		return
+	end
+	local api = SPF()
+	local ok, current = false, nil
+	if api and api.CurrentStop then
+		ok, current = pcall(api.CurrentStop, OWNER)
+	end
+	if not ok or type(current) ~= "number" then
+		ns.active = nil -- the route ended or someone else owns the journey now
+		return
+	end
+	pending = true
+	C_Timer.After(1, function()
+		pending = nil
+		if ns.active == a1 and not InCombatLockdown() then
+			ns.Route(a1.dungeons, a1.withEntrance, a1.skip, true)
+		end
+	end)
+end
+
 local replan = CreateFrame("Frame")
 replan:RegisterEvent("QUEST_TURNED_IN")
 replan:RegisterEvent("QUEST_ACCEPTED")
+replan:RegisterEvent("QUEST_LOG_UPDATE")
 replan:SetScript("OnEvent", function(_, event, a, b)
 	local a1 = ns.active
 	if not a1 then
 		return
 	end
-	local questID = event == "QUEST_TURNED_IN" and a or (b or a)
-	if not a1.chain[questID] then
-		return
-	end
-	local api = SPF()
-	local current = api and api.CurrentStop and select(2, pcall(api.CurrentStop, OWNER))
-	if type(current) ~= "number" then
-		ns.active = nil -- the route ended or someone else owns the journey now
-		return
-	end
-	C_Timer.After(1, function()
-		if ns.active == a1 and not InCombatLockdown() then
-			ns.Route(a1.dungeons, a1.withEntrance, a1.skip, true)
+	if event == "QUEST_LOG_UPDATE" then
+		local sig = Signature(a1.chain)
+		if a1.sig == nil then
+			a1.sig = sig -- first look since the route started: nothing to compare yet
+		elseif sig ~= a1.sig then
+			a1.sig = sig
+			Replan()
 		end
-	end)
+		return
+	end
+	local questID = event == "QUEST_TURNED_IN" and a or (b or a)
+	if a1.chain[questID] then
+		Replan()
+	end
 end)
 
 function ns.Cancel()
