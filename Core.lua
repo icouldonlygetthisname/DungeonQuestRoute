@@ -325,14 +325,33 @@ local function Spots(entity, giverID)
 	for area, points in pairs(ok and Table(spawns) or {}) do
 		local map = type(area) == "number" and MapFor(area)
 		local inside = type(area) == "number" and ns.byArea[area] ~= nil
-		for _, p in ipairs(Table(points) or {}) do
-			local x, y = p[1], p[2]
-			if type(x) == "number" and type(y) == "number" and x >= 0 and x <= 100 and y >= 0 and y <= 100 then
-				out[#out + 1] = { map = map, x = x / 100, y = y / 100, inside = inside }
+		if inside then
+			-- instance spawns are often stored as -1,-1: the area alone says "inside"
+			out[#out + 1] = { inside = true }
+		else
+			for _, p in ipairs(Table(points) or {}) do
+				local x, y = p[1], p[2]
+				if type(x) == "number" and type(y) == "number" and x >= 0 and x <= 100 and y >= 0 and y <= 100 then
+					out[#out + 1] = { map = map, x = x / 100, y = y / 100 }
+				end
 			end
 		end
 	end
 	return out
+end
+
+-- Where a giver with no usable spot is: "inside" when its zone is a dungeon.
+local function Why(entity, giverID, spots)
+	for _, s in ipairs(spots) do
+		if s.inside then
+			return "inside"
+		end
+	end
+	local ok, zoneID = pcall(entity.Get, giverID, "zoneID")
+	if ok and type(zoneID) == "number" and ns.byArea[zoneID] then
+		return "inside"
+	end
+	return "unknown"
 end
 
 -- Where to pick up a quest: { name, npc?, map, x, y } or { name, why = "inside" | "item" | "unknown" }
@@ -343,23 +362,27 @@ function ns.Giver(id)
 	for _, npc in ipairs(Table(starts[1]) or {}) do
 		local ok, values = pcall(lib.Npc.GetAll, npc, { "name", "friendlyToFaction" })
 		local name, friendly = values and values[1], values and values[2]
+		name = type(name) == "string" and name or ("NPC " .. npc)
 		if ok and values and (friendly == nil or friendly == "AH" or friendly == mine or friendly == "") then
-			for _, s in ipairs(Spots(lib.Npc, npc)) do
-				if s.map and not s.inside then
-					return { name = name or ("NPC " .. npc), npc = npc, map = s.map, x = s.x, y = s.y }
+			local spots = Spots(lib.Npc, npc)
+			for _, s in ipairs(spots) do
+				if s.map then
+					return { name = name, npc = npc, map = s.map, x = s.x, y = s.y }
 				end
-				best = best or { name = name or ("NPC " .. npc), why = s.inside and "inside" or "unknown" }
 			end
+			best = best or { name = name, why = Why(lib.Npc, npc, spots) }
 		end
 	end
 	for _, obj in ipairs(Table(starts[2]) or {}) do
 		local ok, name = pcall(lib.Object.Get, obj, "name")
-		for _, s in ipairs(Spots(lib.Object, obj)) do
-			if s.map and not s.inside then
-				return { name = ok and name or ("Object " .. obj), map = s.map, x = s.x, y = s.y }
+		name = ok and type(name) == "string" and name or ("Object " .. obj)
+		local spots = Spots(lib.Object, obj)
+		for _, s in ipairs(spots) do
+			if s.map then
+				return { name = name, map = s.map, x = s.x, y = s.y }
 			end
-			best = best or { name = ok and name or ("Object " .. obj), why = s.inside and "inside" or "unknown" }
 		end
+		best = best or { name = name, why = Why(lib.Object, obj, spots) }
 	end
 	local items = Table(starts[3])
 	if items and items[1] then
@@ -413,8 +436,8 @@ local function Here()
 end
 
 -- Nearest next stop, from where the player stands.
-local function Order(api, stops)
-	local from = Here()
+local function Order(api, stops, from)
+	from = from or Here()
 	if not from then
 		return stops
 	end
@@ -436,36 +459,39 @@ local function Order(api, stops)
 	return out
 end
 
--- Builds the pickup list for a dungeon: { stops = {...}, skipped = { {quest, why}, ... } }
-function ns.Plan(d)
+-- Builds the pickup list for some dungeons. skip[questID] = true leaves a quest out.
+-- Returns { stops = {...}, skipped = { {name, why, giver}, ... } }
+function ns.Plan(dungeons, skip)
 	RefreshLog()
-	local stops, byGiver, skipped = {}, {}, {}
-	for _, id in ipairs(d.quests) do
-		local st = ns.Status(id)
-		if st.pickup then
-			local g = ns.Giver(st.pickup)
-			local qname = Q(st.pickup, "name") or ("Quest " .. st.pickup)
-			if g.map then
-				local key = g.npc and ("n" .. g.npc) or string.format("%d:%.3f:%.3f", g.map, g.x, g.y)
-				local stop = byGiver[key]
-				if not stop then
-					stop = { map = g.map, x = g.x, y = g.y, npc = g.npc, giver = g.name, quests = {}, ids = {} }
-					byGiver[key] = stop
-					stops[#stops + 1] = stop
-				end
-				if not stop.ids[st.pickup] then
-					stop.ids[st.pickup] = true
+	skip = skip or {}
+	local stops, byGiver, skipped, seen = {}, {}, {}, {}
+	for _, d in ipairs(dungeons) do
+		for _, id in ipairs(d.quests) do
+			local st = ns.Status(id)
+			if st.pickup and not skip[id] and not seen[st.pickup] then
+				seen[st.pickup] = true
+				local g = ns.Giver(st.pickup)
+				local qname = Q(st.pickup, "name") or ("Quest " .. st.pickup)
+				if g.map then
+					local key = g.npc and ("n" .. g.npc) or string.format("%d:%.3f:%.3f", g.map, g.x, g.y)
+					local stop = byGiver[key]
+					if not stop then
+						stop = { map = g.map, x = g.x, y = g.y, npc = g.npc, giver = g.name, quests = {} }
+						byGiver[key] = stop
+						stops[#stops + 1] = stop
+					end
 					stop.quests[#stop.quests + 1] = qname
+				elseif g.why ~= "inside" then
+					skipped[#skipped + 1] = { name = qname, why = g.why, giver = g.name }
 				end
-			else
-				skipped[#skipped + 1] = { name = qname, why = g.why, giver = g.name }
 			end
 		end
 	end
 	return { stops = stops, skipped = skipped }
 end
 
-function ns.Route(d, withEntrance)
+-- Routes every wanted pickup of the given dungeons, then (optionally) their entrances.
+function ns.Route(dungeons, withEntrance, skip)
 	local api = SPF()
 	if not api or type(api.NavigateRoute) ~= "function" then
 		Print("Shortest Path Forever is not loaded.")
@@ -475,7 +501,12 @@ function ns.Route(d, withEntrance)
 		Print("Can't plan a route in combat.")
 		return
 	end
-	local plan = ns.Plan(d)
+	local nameList = {}
+	for _, d in ipairs(dungeons) do
+		nameList[#nameList + 1] = d.name
+	end
+	local names = table.concat(nameList, ", ")
+	local plan = ns.Plan(dungeons, skip)
 	local stops = Order(api, plan.stops)
 	local out = {}
 	for _, s in ipairs(stops) do
@@ -492,29 +523,33 @@ function ns.Route(d, withEntrance)
 			tooltip = table.concat(s.quests, "\n"),
 		}
 	end
-	if withEntrance and d.entrance then
-		out[#out + 1] = {
-			map = d.entrance.map,
-			x = d.entrance.x,
-			y = d.entrance.y,
-			kind = "dungeon",
-			title = d.name,
-		}
+	if withEntrance then
+		local doors = {}
+		for _, d in ipairs(dungeons) do
+			if d.entrance then
+				doors[#doors + 1] = { map = d.entrance.map, x = d.entrance.x, y = d.entrance.y, name = d.name }
+			end
+		end
+		for _, e in ipairs(Order(api, doors, stops[#stops])) do
+			if #out < MAX_STOPS then
+				out[#out + 1] = { map = e.map, x = e.x, y = e.y, kind = "dungeon", title = e.name }
+			end
+		end
 	end
-	if #out == 0 then
-		Print("Nothing to pick up for " .. d.name .. ".")
-		return
+	if #stops == 0 then
+		Print("Nothing to pick up outside for " .. names .. ".")
+		if #out == 0 then
+			return
+		end
 	end
 	local ok, started = pcall(api.NavigateRoute, OWNER, out)
 	if ok and started then
-		Print(string.format("Routing %d stop(s) for %s.", #out, d.name))
+		Print(string.format("Routing %d pickup stop(s) for %s.", #stops, names))
 	else
 		Print("Shortest Path didn't take the route (still loading, journeys off, or no position). Try again in a moment.")
 	end
 	for _, s in ipairs(plan.skipped) do
-		local why = s.why == "item" and ("starts from " .. s.giver)
-			or s.why == "inside" and ("pick up inside the dungeon from " .. s.giver)
-			or "no known pickup spot"
+		local why = s.why == "item" and ("starts from " .. s.giver) or "no known pickup spot"
 		Print(string.format("  %s: %s", s.name, why))
 	end
 end

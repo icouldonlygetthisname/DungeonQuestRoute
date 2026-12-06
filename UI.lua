@@ -1,10 +1,11 @@
 local ADDON, ns = ...
 
-local ROW_H = 18
-local LIST_W, QUEST_W, HEIGHT = 210, 400, 420
+local ROW_H = 20
+local LIST_W, QUEST_W, LIST_H = 230, 440, 370
 
-local frame, dungeonRows, questLines, selected
+local frame, dungeonRows, questRows, selected, routeButton
 local entranceCheck
+local ticked = {} -- dungeons ticked for the route (by name)
 
 local COLORS = {
 	available = "|cffffd100", -- yellow: go get it
@@ -15,6 +16,18 @@ local COLORS = {
 	level = "|cffff4444",
 }
 
+local function Skip()
+	DungeonQuestRouteDB.skip = DungeonQuestRouteDB.skip or {}
+	return DungeonQuestRouteDB.skip
+end
+
+local function GiverText(g)
+	return g.map and ("from " .. g.name)
+		or g.why == "item" and ("starts from " .. g.name)
+		or g.why == "inside" and ("inside the dungeon: " .. g.name)
+		or ("no known spot: " .. g.name)
+end
+
 local function StatusText(id, st)
 	local Q = ns.Q
 	local name = Q(id, "name") or ("Quest " .. id)
@@ -22,13 +35,9 @@ local function StatusText(id, st)
 	local c = COLORS[st.status] or "|cffffffff"
 	local tail
 	if st.status == "available" then
-		local g = ns.Giver(id)
-		tail = g.map and ("from " .. g.name)
-			or g.why == "item" and ("starts from " .. g.name)
-			or g.why == "inside" and ("inside: " .. g.name)
-			or "pickup unknown"
+		tail = GiverText(ns.Giver(id))
 	elseif st.status == "chain" then
-		tail = "first: " .. (Q(st.step, "name") or st.step) .. " (" .. ns.Giver(st.step).name .. ")"
+		tail = "first get " .. (Q(st.step, "name") or st.step) .. ", " .. GiverText(ns.Giver(st.step))
 	elseif st.status == "chainlog" then
 		tail = "on earlier step: " .. (Q(st.step, "name") or st.step)
 	elseif st.status == "inlog" then
@@ -41,9 +50,51 @@ local function StatusText(id, st)
 	return string.format("%s[%d] %s|r |cffaaaaaa- %s|r", c, lvl, name, tail or "")
 end
 
+local function TickedList()
+	local list = {}
+	for _, d in ipairs(ns.dungeons or {}) do
+		if ticked[d.name] then
+			list[#list + 1] = d
+		end
+	end
+	return list
+end
+
+local function UpdateRouteButton()
+	local n = #TickedList()
+	if n > 0 then
+		routeButton:SetText(string.format("Route %d dungeon%s", n, n == 1 and "" or "s"))
+	else
+		routeButton:SetText("Route this dungeon")
+	end
+end
+
+local function QuestRow(i)
+	local r = questRows[i]
+	if r then
+		return r
+	end
+	r = CreateFrame("Frame", nil, frame.questChild)
+	r:SetSize(QUEST_W - 30, ROW_H)
+	r:SetPoint("TOPLEFT", 0, -(i - 1) * ROW_H)
+	r.check = CreateFrame("CheckButton", nil, r, "UICheckButtonTemplate")
+	r.check:SetSize(20, 20)
+	r.check:SetPoint("LEFT", 0, 0)
+	r.check:SetScript("OnClick", function(self)
+		Skip()[r.id] = (not self:GetChecked()) or nil
+	end)
+	r.text = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	r.text:SetPoint("LEFT", 22, 0)
+	r.text:SetPoint("RIGHT", 0, 0)
+	r.text:SetJustifyH("LEFT")
+	r.text:SetWordWrap(false)
+	questRows[i] = r
+	return r
+end
+
 local function ShowQuests()
-	for _, l in ipairs(questLines) do
-		l:Hide()
+	for _, r in ipairs(questRows) do
+		r:Hide()
 	end
 	if not selected then
 		frame.questTitle:SetText("Pick a dungeon")
@@ -55,9 +106,6 @@ local function ShowQuests()
 		local st = ns.Status(id)
 		if st.status ~= "hidden" then
 			rows[#rows + 1] = { id = id, st = st, lvl = tonumber(ns.Q(id, "questLevel")) or 0 }
-			if st.pickup then
-				need = need + 1
-			end
 		end
 	end
 	table.sort(rows, function(a, b)
@@ -66,27 +114,31 @@ local function ShowQuests()
 		end
 		return a.id < b.id
 	end)
-	frame.questTitle:SetText(string.format("%s  |cffaaaaaa(%d to pick up)|r", selected.name, need))
-	for i, r in ipairs(rows) do
-		local l = questLines[i]
-		if not l then
-			l = frame.questChild:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-			l:SetJustifyH("LEFT")
-			l:SetWidth(QUEST_W - 30)
-			l:SetWordWrap(false)
-			l:SetPoint("TOPLEFT", 4, -(i - 1) * ROW_H)
-			questLines[i] = l
+	local skip = Skip()
+	for i, row in ipairs(rows) do
+		local r = QuestRow(i)
+		r.id = row.id
+		r.text:SetText(StatusText(row.id, row.st))
+		-- a tick box only where there is a giver to route to
+		local g = row.st.pickup and ns.Giver(row.st.pickup)
+		if g and g.map then
+			r.check:Show()
+			r.check:SetChecked(not skip[row.id])
+			if not skip[row.id] then
+				need = need + 1
+			end
+		else
+			r.check:Hide()
 		end
-		l:SetText(StatusText(r.id, r.st))
-		l:Show()
+		r:Show()
 	end
 	if #rows == 0 then
-		local l = questLines[1]
-		if l then
-			l:SetText("|cffaaaaaaNo quests for this character.|r")
-			l:Show()
-		end
+		local r = QuestRow(1)
+		r.check:Hide()
+		r.text:SetText("|cffaaaaaaNo quests for this character.|r")
+		r:Show()
 	end
+	frame.questTitle:SetText(string.format("%s  |cffaaaaaa(%d to pick up)|r", selected.name, need))
 	frame.questChild:SetHeight(math.max(1, #rows * ROW_H))
 end
 
@@ -105,8 +157,15 @@ local function BuildDungeonList()
 			b = CreateFrame("Button", nil, frame.listChild)
 			b:SetSize(LIST_W - 30, ROW_H)
 			b:SetPoint("TOPLEFT", 0, -(i - 1) * ROW_H)
+			b.check = CreateFrame("CheckButton", nil, b, "UICheckButtonTemplate")
+			b.check:SetSize(20, 20)
+			b.check:SetPoint("LEFT", 0, 0)
+			b.check:SetScript("OnClick", function(self)
+				ticked[b.dungeon.name] = self:GetChecked() or nil
+				UpdateRouteButton()
+			end)
 			b.text = b:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-			b.text:SetPoint("LEFT", 4, 0)
+			b.text:SetPoint("LEFT", 22, 0)
 			b.text:SetJustifyH("LEFT")
 			b:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
 			b.sel = b:CreateTexture(nil, "BACKGROUND")
@@ -119,10 +178,12 @@ local function BuildDungeonList()
 			dungeonRows[i] = b
 		end
 		b.dungeon = d
+		b.check:SetChecked(ticked[d.name] == true)
 		b.text:SetText(string.format("|cffaaaaaa%2d|r  %s", d.minLevel or 0, d.name))
 		b:Show()
 	end
 	frame.listChild:SetHeight(math.max(1, #(ns.dungeons or {}) * ROW_H))
+	UpdateRouteButton()
 end
 
 local function Scroll(parent, w, h)
@@ -136,7 +197,7 @@ end
 
 local function Create()
 	frame = CreateFrame("Frame", "DungeonQuestRouteFrame", UIParent, "BasicFrameTemplateWithInset")
-	frame:SetSize(LIST_W + QUEST_W + 30, HEIGHT + 70)
+	frame:SetSize(LIST_W + QUEST_W + 30, LIST_H + 110)
 	frame:SetPoint("CENTER")
 	frame:SetMovable(true)
 	frame:EnableMouse(true)
@@ -146,39 +207,56 @@ local function Create()
 	frame:SetFrameStrata("HIGH")
 	frame:SetClampedToScreen(true)
 	tinsert(UISpecialFrames, "DungeonQuestRouteFrame")
-	if not frame.TitleText then
-		frame.TitleText = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-		frame.TitleText:SetPoint("TOP", 0, -5)
-	end
 	frame.TitleText:SetText("Dungeon Quest Route")
 
+	local hint = frame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+	hint:SetPoint("TOPLEFT", 14, -30)
+	hint:SetText("Tick dungeons to route together. Click a name to see its quests.")
+
 	local list
-	list, frame.listChild = Scroll(frame, LIST_W, HEIGHT)
-	list:SetPoint("TOPLEFT", 10, -32)
+	list, frame.listChild = Scroll(frame, LIST_W, LIST_H)
+	list:SetPoint("TOPLEFT", 10, -50)
 
 	frame.questTitle = frame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-	frame.questTitle:SetPoint("TOPLEFT", LIST_W + 16, -32)
+	frame.questTitle:SetPoint("TOPLEFT", LIST_W + 16, -50)
 	local quests
-	quests, frame.questChild = Scroll(frame, QUEST_W, HEIGHT - 22)
-	quests:SetPoint("TOPLEFT", LIST_W + 12, -54)
+	quests, frame.questChild = Scroll(frame, QUEST_W, LIST_H - 24)
+	quests:SetPoint("TOPLEFT", LIST_W + 12, -74)
 
-	local route = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
-	route:SetSize(150, 24)
-	route:SetPoint("BOTTOMRIGHT", -12, 10)
-	route:SetText("Route pickups")
-	route:SetScript("OnClick", function()
-		if selected then
-			ns.Route(selected, entranceCheck:GetChecked())
-		else
-			ns.Print("Pick a dungeon first.")
+	local legend = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	legend:SetPoint("BOTTOMLEFT", 14, 42)
+	legend:SetText(COLORS.available .. "to pick up|r   " .. COLORS.chain .. "chain step first|r   "
+		.. COLORS.chainlog .. "chain in progress|r   " .. COLORS.inlog .. "in log|r   "
+		.. COLORS.level .. "level too low|r   " .. COLORS.done .. "done|r")
+
+	routeButton = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+	routeButton:SetSize(160, 24)
+	routeButton:SetPoint("BOTTOMRIGHT", -12, 10)
+	routeButton:SetScript("OnClick", function()
+		local list = TickedList()
+		if #list == 0 and selected then
+			list = { selected }
 		end
+		if #list == 0 then
+			return ns.Print("Pick a dungeon first.")
+		end
+		ns.Route(list, entranceCheck:GetChecked(), Skip())
 	end)
 
 	local cancel = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
-	cancel:SetSize(100, 24)
-	cancel:SetPoint("RIGHT", route, "LEFT", -6, 0)
+	cancel:SetSize(90, 24)
+	cancel:SetPoint("RIGHT", routeButton, "LEFT", -6, 0)
 	cancel:SetText("Stop route")
 	cancel:SetScript("OnClick", ns.Cancel)
+
+	local clear = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+	clear:SetSize(90, 24)
+	clear:SetPoint("RIGHT", cancel, "LEFT", -6, 0)
+	clear:SetText("Untick all")
+	clear:SetScript("OnClick", function()
+		wipe(ticked)
+		BuildDungeonList()
+	end)
 
 	entranceCheck = CreateFrame("CheckButton", nil, frame, "UICheckButtonTemplate")
 	entranceCheck:SetSize(24, 24)
@@ -189,13 +267,7 @@ local function Create()
 	end)
 	local label = entranceCheck:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
 	label:SetPoint("LEFT", entranceCheck, "RIGHT", 2, 0)
-	label:SetText("End the route at the dungeon entrance")
-
-	local legend = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-	legend:SetPoint("BOTTOMLEFT", 14, 40)
-	legend:SetText(COLORS.available .. "to pick up|r  " .. COLORS.chain .. "chain step first|r  "
-		.. COLORS.chainlog .. "chain in progress|r  " .. COLORS.inlog .. "in log|r  "
-		.. COLORS.level .. "level too low|r  " .. COLORS.done .. "done|r")
+	label:SetText("End at the dungeon entrance")
 
 	frame:RegisterEvent("QUEST_LOG_UPDATE")
 	frame:RegisterEvent("QUEST_TURNED_IN")
@@ -204,7 +276,7 @@ local function Create()
 			ShowQuests()
 		end
 	end)
-	dungeonRows, questLines = {}, {}
+	dungeonRows, questRows = {}, {}
 end
 
 local function Open(arg)
@@ -226,7 +298,7 @@ local function Open(arg)
 		BuildDungeonList()
 		local d = ns.Find(arg) or selected
 		if not d then
-			-- the dungeon of the zone you're in, else the first one around your level
+			-- the dungeon of the zone you're in, else the last one at or below your level
 			local level = UnitLevel("player")
 			for _, x in ipairs(ns.dungeons) do
 				if x.name == GetRealZoneText() then
@@ -266,7 +338,7 @@ SlashCmdList.DUNGEONQUESTROUTE = function(msg)
 		ns.Load(function()
 			local d = ns.Find(name ~= "" and name or GetRealZoneText()) or selected
 			if d then
-				ns.Route(d, DungeonQuestRouteDB.entrance ~= false)
+				ns.Route({ d }, DungeonQuestRouteDB.entrance ~= false, Skip())
 			else
 				ns.Print("Which dungeon? /dqr route <name>")
 			end
