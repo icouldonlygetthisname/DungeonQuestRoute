@@ -941,7 +941,14 @@ local function Signature(chain)
 				done = done + 1
 			end
 		end
-		parts[#parts + 1] = string.format("%d:%s:%d", id, tostring(C_QuestLog.IsComplete and C_QuestLog.IsComplete(id)), done)
+		local held = 0
+		for _, item in ipairs(Table(Q(id, "requiredSourceItems")) or {}) do
+			local count = (C_Item and C_Item.GetItemCount and C_Item.GetItemCount(item)) or 0
+			if count > 0 then
+				held = held + 1
+			end
+		end
+		parts[#parts + 1] = string.format("%d:%s:%d:%d", id, tostring(C_QuestLog.IsComplete and C_QuestLog.IsComplete(id)), done, held)
 	end
 	table.sort(parts)
 	return table.concat(parts, ",")
@@ -988,6 +995,7 @@ local replan = CreateFrame("Frame")
 replan:RegisterEvent("QUEST_TURNED_IN")
 replan:RegisterEvent("QUEST_ACCEPTED")
 replan:RegisterEvent("QUEST_LOG_UPDATE")
+replan:RegisterEvent("BAG_UPDATE_DELAYED") -- required items (mana crystals) aren't quest-log lines
 replan:SetScript("OnEvent", function(_, event, a, b)
 	if event == "QUEST_TURNED_IN" and type(a) == "number" then
 		turnedIn[a] = true
@@ -996,7 +1004,7 @@ replan:SetScript("OnEvent", function(_, event, a, b)
 	if not a1 then
 		return
 	end
-	if event == "QUEST_LOG_UPDATE" then
+	if event == "QUEST_LOG_UPDATE" or event == "BAG_UPDATE_DELAYED" then
 		local sig = Signature(a1.chain)
 		if a1.sig == nil then
 			a1.sig = sig -- first look since the route started: nothing to compare yet
