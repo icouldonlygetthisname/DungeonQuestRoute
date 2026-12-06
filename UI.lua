@@ -220,7 +220,7 @@ local function Open(arg)
 			frame.questTitle:SetText("|cffff4444QuestieDB is not installed or enabled.|r")
 			return
 		elseif ns.state == "failed" then
-			frame.questTitle:SetText("|cffff4444This QuestieDB version can't be read.|r")
+			frame.questTitle:SetText("|cffff4444This QuestieDB version can't be read (" .. tostring(ns.failReason) .. ").|r")
 			return
 		end
 		BuildDungeonList()

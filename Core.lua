@@ -21,6 +21,20 @@ local function Table(value)
 	return type(value) == "table" and value or nil
 end
 
+-- QuestieDB keeps most zone tables as Lua source ("return {...}"); dungeons is a real table.
+local function Source(value)
+	if type(value) == "table" then
+		return value
+	end
+	local chunk = type(value) == "string" and loadstring(value)
+	if not chunk then
+		return nil
+	end
+	setfenv(chunk, {})
+	local ok, result = pcall(chunk)
+	return ok and type(result) == "table" and result or nil
+end
+
 ---------------------------------------------------------------------------------------------------------------------
 -- QuestieDB access
 ---------------------------------------------------------------------------------------------------------------------
@@ -32,27 +46,31 @@ local function Fit()
 	end
 	local ok, fits = pcall(l.RequireContract, CONTRACT)
 	if not (ok and fits) then
-		return false, "failed"
+		return false, "failed", "contract"
 	end
 	local support = l.Support
 	if not (type(support) == "table" and type(support.Get) == "function") then
-		return false, "failed"
+		return false, "failed", "no Support"
 	end
 	local ok2, zoneDB = pcall(support.Get, "ZoneDB")
 	local private = ok2 and type(zoneDB) == "table" and Table(zoneDB.private)
-	if not (private and Table(private.areaIdToUiMapId) and Table(private.dungeons)) then
-		return false, "failed"
+	if not private then
+		return false, "failed", "no ZoneDB"
+	end
+	local area, dungeons = Source(private.areaIdToUiMapId), Source(private.dungeons)
+	if not (area and dungeons) then
+		return false, "failed", "no zone or dungeon table"
 	end
 	if not (Table(l.Quest) and Table(l.Npc) and Table(l.Object)) then
-		return false, "failed"
+		return false, "failed", "no Quest/Npc/Object entity"
 	end
 	lib = l
 	zone = {
-		area = private.areaIdToUiMapId,
-		areaOverride = Table(private.areaIdToUiMapIdOverride) or {},
-		parent = Table(private.subZoneToParentZone) or {},
-		parentOverride = Table(private.subZoneToParentZoneOverride) or {},
-		dungeons = private.dungeons,
+		area = area,
+		areaOverride = Source(private.areaIdToUiMapIdOverride) or {},
+		parent = Source(private.subZoneToParentZone) or {},
+		parentOverride = Source(private.subZoneToParentZoneOverride) or {},
+		dungeons = dungeons,
 	}
 	return true
 end
@@ -85,9 +103,10 @@ function ns.Load(onDone)
 		ns.onLoaded = onDone or ns.onLoaded
 		return
 	end
-	local ok, why = Fit()
+	local ok, why, detail = Fit()
 	if not ok then
 		ns.state = why
+		ns.failReason = detail
 		return onDone and onDone()
 	end
 	ns.state = "loading"
