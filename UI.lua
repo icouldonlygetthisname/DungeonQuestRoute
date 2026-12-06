@@ -42,7 +42,7 @@ local function StatusText(id, st)
 		local n = ns.Next(st.step)
 		tail = "finish " .. (Q(st.step, "name") or st.step)
 			.. (n and (n.complete and (" - turn in" .. (n.npc and (" at " .. n.name) or ""))
-				or (" - objective" .. (n.objective and (": " .. n.name) or " (game marker)"))) or " (no marker)")
+				or (" - objective" .. (n.objective and (": " .. n.name) or " (game marker)"))) or " - objective location unknown, check the quest log")
 	elseif st.status == "inlog" then
 		tail = "in log"
 	elseif st.status == "done" then

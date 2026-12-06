@@ -535,10 +535,21 @@ local function Objectives(id)
 		AddPoints(e.spots, trigger[2])
 		entries[#entries + 1] = e
 	end
+	-- extra objectives: { spawnList?, icon, text, objectiveIndex, references? }. Kept even without spots so
+	-- the order match still lines up; references ({ {"monster", npcID}, {"object", id} }) give spots.
 	for _, row in ipairs(Table(Q(id, "extraObjectives")) or {}) do
-		if Table(row) and Table(row[1]) then
+		if Table(row) then
 			local e = { name = row[3], kind = "event", spots = {} }
 			AddPoints(e.spots, row[1])
+			for _, ref in ipairs(Table(row[5]) or {}) do
+				if Table(ref) and type(ref[2]) == "number" then
+					if ref[1] == "monster" then
+						AddSpots(e.spots, lib.Npc, ref[2])
+					elseif ref[1] == "object" then
+						AddSpots(e.spots, lib.Object, ref[2])
+					end
+				end
+			end
 			entries[#entries + 1] = e
 		end
 	end
@@ -565,26 +576,34 @@ local function ObjectiveSpot(id)
 	return best
 end
 
-function ns.Next(id)
-	local complete = C_QuestLog.IsComplete and C_QuestLog.IsComplete(id) or false
-	if complete then
-		local g = Locate(Q(id, "finishedBy"))
-		if g.map then
-			g.complete = true
-			return g
-		end
-	else
-		-- QuestieDB's objective spots first: the game's own marker for these quests often points at the turn-in
-		local spot = ObjectiveSpot(id)
-		if spot then
-			return spot
+-- Every known spot of the NPCs and objects a quest is handed in to.
+local function TurnInSpots(id)
+	local fin = Table(Q(id, "finishedBy")) or {}
+	local out = {}
+	for _, npc in ipairs(Table(fin[1]) or {}) do
+		for _, s in ipairs(Spots(lib.Npc, npc)) do
+			if s.map then
+				out[#out + 1] = s
+			end
 		end
 	end
-	-- the game's own markers: next waypoint, else an objective (or turn-in) POI on the quest's map
+	for _, o in ipairs(Table(fin[2]) or {}) do
+		for _, s in ipairs(Spots(lib.Object, o)) do
+			if s.map then
+				out[#out + 1] = s
+			end
+		end
+	end
+	return out
+end
+
+-- The game's own markers for a quest: its next waypoint, then its non-start POIs on the quest's map.
+local function GameMarkers(id)
+	local out = {}
 	if C_QuestLog.GetNextWaypoint then
 		local ok, map, x, y = pcall(C_QuestLog.GetNextWaypoint, id)
 		if ok and ValidPoint(map, x, y) then
-			return { name = complete and "turn in" or "objective", map = map, x = x, y = y, complete = complete }
+			out[#out + 1] = { map = map, x = x, y = y }
 		end
 	end
 	-- Forever takes the questID; Ketho's stub has no parameters
@@ -593,8 +612,43 @@ function ns.Next(id)
 	if qmap and qmap > 0 and C_QuestLog.GetQuestsOnMap then
 		for _, poi in ipairs(C_QuestLog.GetQuestsOnMap(qmap) or {}) do
 			if poi.questID == id and not poi.isQuestStart and ValidPoint(qmap, poi.x, poi.y) then
-				return { name = complete and "turn in" or "objective", map = qmap, x = poi.x, y = poi.y, complete = complete }
+				out[#out + 1] = { map = qmap, x = poi.x, y = poi.y }
 			end
+		end
+	end
+	return out
+end
+
+-- Where to go next for a quest in the log. Complete: the turn-in (QuestieDB, else the game's marker).
+-- Not complete: QuestieDB's nearest unfinished objective, else a game marker that is not the turn-in NPC
+-- (for Forever's own quests the game often marks the turn-in while objectives are open, which sent the
+-- route to the giver of the next step). nil when no objective spot is known.
+function ns.Next(id)
+	local complete = C_QuestLog.IsComplete and C_QuestLog.IsComplete(id) or false
+	if complete then
+		local g = Locate(Q(id, "finishedBy"))
+		if g.map then
+			g.complete = true
+			return g
+		end
+		local m = GameMarkers(id)[1]
+		return m and { name = "turn in", map = m.map, x = m.x, y = m.y, complete = true }
+	end
+	local spot = ObjectiveSpot(id)
+	if spot then
+		return spot
+	end
+	local turnIns = TurnInSpots(id)
+	for _, m in ipairs(GameMarkers(id)) do
+		local atTurnIn = false
+		for _, t in ipairs(turnIns) do
+			if t.map == m.map and Dist2(t, m) < 0.03 ^ 2 then
+				atTurnIn = true
+				break
+			end
+		end
+		if not atTurnIn then
+			return { name = "game marker", map = m.map, x = m.x, y = m.y, marker = true }
 		end
 	end
 end
@@ -798,7 +852,7 @@ function ns.Route(dungeons, withEntrance, skip, quiet)
 	end
 	for _, s in ipairs(plan.skipped) do
 		local why = s.why == "item" and ("starts from " .. s.giver)
-			or s.why == "objective" and "in your log, no map marker for its objective"
+			or s.why == "objective" and "in your log; QuestieDB has no location for its objective"
 			or "no known pickup spot"
 		Print(string.format("  %s: %s", s.name, why))
 	end
