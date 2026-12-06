@@ -39,7 +39,9 @@ local function StatusText(id, st)
 	elseif st.status == "chain" then
 		tail = "first get " .. (Q(st.step, "name") or st.step) .. ", " .. GiverText(ns.Giver(st.step))
 	elseif st.status == "chainlog" then
-		tail = "on earlier step: " .. (Q(st.step, "name") or st.step)
+		local n = ns.Next(st.step)
+		tail = "finish " .. (Q(st.step, "name") or st.step)
+			.. (n and (n.complete and (" - turn in" .. (n.npc and (" at " .. n.name) or "")) or " - objective") or " (no marker)")
 	elseif st.status == "inlog" then
 		tail = "in log"
 	elseif st.status == "done" then
@@ -121,6 +123,7 @@ local function ShowQuests()
 		r.text:SetText(StatusText(row.id, row.st))
 		-- a tick box only where there is a giver to route to
 		local g = row.st.pickup and ns.Giver(row.st.pickup)
+			or row.st.status == "chainlog" and ns.Next(row.st.step)
 		if g and g.map then
 			r.check:Show()
 			r.check:SetChecked(not skip[row.id])

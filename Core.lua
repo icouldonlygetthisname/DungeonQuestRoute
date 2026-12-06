@@ -355,8 +355,8 @@ local function Why(entity, giverID, spots)
 end
 
 -- Where to pick up a quest: { name, npc?, map, x, y } or { name, why = "inside" | "item" | "unknown" }
-function ns.Giver(id)
-	local starts = Table(Q(id, "startedBy")) or {}
+local function Locate(starts)
+	starts = Table(starts) or {}
 	local mine = Faction()
 	local best
 	for _, npc in ipairs(Table(starts[1]) or {}) do
@@ -390,6 +390,45 @@ function ns.Giver(id)
 		return { name = ok and name or ("item " .. items[1]), why = "item" }
 	end
 	return best or { name = "?", why = "unknown" }
+end
+
+function ns.Giver(id)
+	return Locate(Q(id, "startedBy"))
+end
+
+-- Where to go next for a quest in the log: its turn-in when complete, else the game's marker for the next
+-- objective. { name, npc?, map, x, y, complete } or nil when nothing is known.
+local function ValidPoint(map, x, y)
+	return type(map) == "number" and map > 0 and type(x) == "number" and type(y) == "number"
+		and x >= 0 and x <= 1 and y >= 0 and y <= 1
+end
+
+function ns.Next(id)
+	local complete = C_QuestLog.IsComplete and C_QuestLog.IsComplete(id) or false
+	if complete then
+		local g = Locate(Q(id, "finishedBy"))
+		if g.map then
+			g.complete = true
+			return g
+		end
+	end
+	-- the game's own markers: next waypoint, else an objective (or turn-in) POI on the quest's map
+	if C_QuestLog.GetNextWaypoint then
+		local ok, map, x, y = pcall(C_QuestLog.GetNextWaypoint, id)
+		if ok and ValidPoint(map, x, y) then
+			return { name = complete and "turn in" or "objective", map = map, x = x, y = y, complete = complete }
+		end
+	end
+	-- Forever takes the questID; Ketho's stub has no parameters
+	---@diagnostic disable-next-line: redundant-parameter
+	local qmap = GetQuestUiMapID and GetQuestUiMapID(id)
+	if qmap and qmap > 0 and C_QuestLog.GetQuestsOnMap then
+		for _, poi in ipairs(C_QuestLog.GetQuestsOnMap(qmap) or {}) do
+			if poi.questID == id and not poi.isQuestStart and ValidPoint(qmap, poi.x, poi.y) then
+				return { name = complete and "turn in" or "objective", map = qmap, x = poi.x, y = poi.y, complete = complete }
+			end
+		end
+	end
 end
 
 ---------------------------------------------------------------------------------------------------------------------
@@ -464,11 +503,35 @@ end
 function ns.Plan(dungeons, skip)
 	RefreshLog()
 	skip = skip or {}
-	local stops, byGiver, skipped, seen = {}, {}, {}, {}
+	local stops, byGiver, skipped, seen, chain = {}, {}, {}, {}, {}
 	for _, d in ipairs(dungeons) do
 		for _, id in ipairs(d.quests) do
 			local st = ns.Status(id)
-			if st.pickup and not skip[id] and not seen[st.pickup] then
+			if st.status == "chainlog" and not skip[id] and not seen[st.step] then
+				-- an earlier step of the chain is in the log: finish it (objective or turn-in)
+				seen[st.step] = true
+				chain[st.step] = true
+				local n = ns.Next(st.step)
+				local qname = Q(st.step, "name") or ("Quest " .. st.step)
+				if n then
+					local key = n.npc and ("n" .. n.npc) or string.format("%d:%.3f:%.3f", n.map, n.x, n.y)
+					local stop = byGiver[key]
+					if not stop then
+						stop = {
+							map = n.map, x = n.x, y = n.y, npc = n.npc, quests = {},
+							giver = n.npc and n.name or (qname .. (n.complete and " (turn in)" or "")),
+						}
+						byGiver[key] = stop
+						stops[#stops + 1] = stop
+					end
+					stop.quests[#stop.quests + 1] = qname .. (n.complete and " (turn in)" or " (objective)")
+				else
+					skipped[#skipped + 1] = { name = qname, why = "objective", giver = qname }
+				end
+			elseif st.pickup and not skip[id] and not seen[st.pickup] then
+				if st.status == "chain" then
+					chain[st.pickup] = true
+				end
 				seen[st.pickup] = true
 				local g = ns.Giver(st.pickup)
 				local qname = Q(st.pickup, "name") or ("Quest " .. st.pickup)
@@ -487,11 +550,11 @@ function ns.Plan(dungeons, skip)
 			end
 		end
 	end
-	return { stops = stops, skipped = skipped }
+	return { stops = stops, skipped = skipped, chain = chain }
 end
 
 -- Routes every wanted pickup of the given dungeons, then (optionally) their entrances.
-function ns.Route(dungeons, withEntrance, skip)
+function ns.Route(dungeons, withEntrance, skip, quiet)
 	local api = SPF()
 	if not api or type(api.NavigateRoute) ~= "function" then
 		Print("Shortest Path Forever is not loaded.")
@@ -544,17 +607,50 @@ function ns.Route(dungeons, withEntrance, skip)
 	end
 	local ok, started = pcall(api.NavigateRoute, OWNER, out)
 	if ok and started then
-		Print(string.format("Routing %d pickup stop(s) for %s.", #stops, names))
+		ns.active = { dungeons = dungeons, withEntrance = withEntrance, skip = skip, chain = plan.chain }
+		Print(string.format("%s %d stop(s) for %s.", quiet and "Re-planned:" or "Routing", #stops, names))
 	else
 		Print("Shortest Path didn't take the route (still loading, journeys off, or no position). Try again in a moment.")
 	end
+	if quiet then
+		return
+	end
 	for _, s in ipairs(plan.skipped) do
-		local why = s.why == "item" and ("starts from " .. s.giver) or "no known pickup spot"
+		local why = s.why == "item" and ("starts from " .. s.giver)
+			or s.why == "objective" and "in your log, no map marker for its objective"
+			or "no known pickup spot"
 		Print(string.format("  %s: %s", s.name, why))
 	end
 end
 
+-- Handing in a chain step (or taking a new one) changes what comes next: plan the route again while it's ours.
+local replan = CreateFrame("Frame")
+replan:RegisterEvent("QUEST_TURNED_IN")
+replan:RegisterEvent("QUEST_ACCEPTED")
+replan:SetScript("OnEvent", function(_, event, a, b)
+	local a1 = ns.active
+	if not a1 then
+		return
+	end
+	local questID = event == "QUEST_TURNED_IN" and a or (b or a)
+	if not a1.chain[questID] then
+		return
+	end
+	local api = SPF()
+	local current = api and api.CurrentStop and select(2, pcall(api.CurrentStop, OWNER))
+	if type(current) ~= "number" then
+		ns.active = nil -- the route ended or someone else owns the journey now
+		return
+	end
+	C_Timer.After(1, function()
+		if ns.active == a1 and not InCombatLockdown() then
+			ns.Route(a1.dungeons, a1.withEntrance, a1.skip, true)
+		end
+	end)
+end)
+
 function ns.Cancel()
+	ns.active = nil
 	local api = SPF()
 	if api and api.Cancel then
 		pcall(api.Cancel, OWNER)
