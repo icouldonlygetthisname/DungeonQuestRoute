@@ -1,0 +1,10 @@
+## Interface: 16001
+## Title: Dungeon Quest Route
+## Notes: Pick a dungeon, see which of its quests you still need, and let Shortest Path route you to every quest giver.
+## Author: icouldonlygetthisname
+## Version: 1.0.0
+## OptionalDeps: QuestieDB, ShortestPathForever
+## SavedVariables: DungeonQuestRouteDB
+
+Core.lua
+UI.lua

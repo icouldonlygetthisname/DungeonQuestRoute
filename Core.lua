@@ -1,0 +1,528 @@
+local ADDON, ns = ...
+
+-- Dungeon quests from QuestieDB (LibQuestieDB, contract 2), grouped by dungeon, with what this character still
+-- needs to do to have each one in the log. The route itself goes to Shortest Path Forever's public API.
+
+local CONTRACT = 2
+local OWNER = "DungeonQuestRoute"
+local MAX_STOPS = 60
+local CHAIN_DEPTH = 10
+
+local lib, zone
+ns.dungeons = nil -- list of { name, areas = {areaID=true}, entrance = {map,x,y}?, quests = {questID,...}, minLevel }
+ns.state = "idle" -- idle | loading | ready | missing | failed
+
+local function Print(msg)
+	DEFAULT_CHAT_FRAME:AddMessage("|cff33ff99Dungeon Quest Route:|r " .. tostring(msg))
+end
+ns.Print = Print
+
+local function Table(value)
+	return type(value) == "table" and value or nil
+end
+
+---------------------------------------------------------------------------------------------------------------------
+-- QuestieDB access
+---------------------------------------------------------------------------------------------------------------------
+
+local function Fit()
+	local l = rawget(_G, "LibQuestieDB")
+	if type(l) ~= "table" or type(l.RequireContract) ~= "function" then
+		return false, "missing"
+	end
+	local ok, fits = pcall(l.RequireContract, CONTRACT)
+	if not (ok and fits) then
+		return false, "failed"
+	end
+	local support = l.Support
+	if not (type(support) == "table" and type(support.Get) == "function") then
+		return false, "failed"
+	end
+	local ok2, zoneDB = pcall(support.Get, "ZoneDB")
+	local private = ok2 and type(zoneDB) == "table" and Table(zoneDB.private)
+	if not (private and Table(private.areaIdToUiMapId) and Table(private.dungeons)) then
+		return false, "failed"
+	end
+	if not (Table(l.Quest) and Table(l.Npc) and Table(l.Object)) then
+		return false, "failed"
+	end
+	lib = l
+	zone = {
+		area = private.areaIdToUiMapId,
+		areaOverride = Table(private.areaIdToUiMapIdOverride) or {},
+		parent = Table(private.subZoneToParentZone) or {},
+		parentOverride = Table(private.subZoneToParentZoneOverride) or {},
+		dungeons = private.dungeons,
+	}
+	return true
+end
+
+-- uiMapID for a QuestieDB area (or its parent zone's)
+local function MapFor(area)
+	local map = zone.areaOverride[area] or zone.area[area]
+	if map then
+		return map
+	end
+	local parent = zone.parentOverride[area] or zone.parent[area]
+	return parent and (zone.areaOverride[parent] or zone.area[parent]) or nil
+end
+
+local function Q(id, key)
+	local ok, value = pcall(lib.Quest.Get, id, key)
+	if ok then
+		return value
+	end
+end
+ns.Q = Q
+
+-- Scans every quest once (a slice per frame) and files the ones whose zoneOrSort is a dungeon area.
+local scanner
+function ns.Load(onDone)
+	if ns.state == "ready" then
+		return onDone and onDone()
+	end
+	if ns.state == "loading" then
+		ns.onLoaded = onDone or ns.onLoaded
+		return
+	end
+	local ok, why = Fit()
+	if not ok then
+		ns.state = why
+		return onDone and onDone()
+	end
+	ns.state = "loading"
+	ns.onLoaded = onDone
+
+	-- dungeons by name (Dire Maul and Stratholme have several entries); area -> dungeon
+	local byName, byArea, list = {}, {}, {}
+	for areaID, entry in pairs(zone.dungeons) do
+		local name = type(entry) == "table" and entry[1]
+		if type(name) == "string" then
+			local d = byName[name]
+			if not d then
+				d = { name = name, areas = {}, quests = {} }
+				byName[name] = d
+				list[#list + 1] = d
+			end
+			d.areas[areaID] = true
+			byArea[areaID] = d
+			for _, alt in ipairs(Table(entry[2]) or {}) do
+				d.areas[alt] = true
+				byArea[alt] = d
+			end
+			local spot = Table(entry[4]) and entry[4][1]
+			if not d.entrance and type(spot) == "table" then
+				local map = MapFor(spot[1])
+				if map and type(spot[2]) == "number" and type(spot[3]) == "number" then
+					d.entrance = { map = map, x = spot[2] / 100, y = spot[3] / 100 }
+				end
+			end
+		end
+	end
+	ns.byArea = byArea
+
+	local ids = lib.Quest.GetAllIds()
+	local i = 0
+	scanner = scanner or CreateFrame("Frame")
+	scanner:SetScript("OnUpdate", function(self)
+		local stop = debugprofilestop() + 8
+		while debugprofilestop() < stop do
+			i = i + 1
+			local id = ids[i]
+			if not id then
+				self:SetScript("OnUpdate", nil)
+				local keep = {}
+				for _, d in ipairs(list) do
+					if #d.quests > 0 then
+						local low
+						for _, qid in ipairs(d.quests) do
+							local lvl = tonumber(Q(qid, "questLevel")) or tonumber(Q(qid, "requiredLevel"))
+							if lvl and lvl > 0 and (not low or lvl < low) then
+								low = lvl
+							end
+						end
+						d.minLevel = low or 0
+						keep[#keep + 1] = d
+					end
+				end
+				table.sort(keep, function(a, b)
+					if a.minLevel ~= b.minLevel then
+						return a.minLevel < b.minLevel
+					end
+					return a.name < b.name
+				end)
+				ns.dungeons = keep
+				ns.state = "ready"
+				local cb = ns.onLoaded
+				ns.onLoaded = nil
+				if cb then
+					cb()
+				end
+				return
+			end
+			local where = Q(id, "zoneOrSort")
+			local d = type(where) == "number" and where > 0 and byArea[where]
+			if d then
+				d.quests[#d.quests + 1] = id
+			end
+		end
+	end)
+end
+
+---------------------------------------------------------------------------------------------------------------------
+-- Player state
+---------------------------------------------------------------------------------------------------------------------
+
+local inLog = {}
+local function RefreshLog()
+	wipe(inLog)
+	if C_QuestLog and C_QuestLog.GetNumQuestLogEntries and C_QuestLog.GetInfo then
+		for i = 1, C_QuestLog.GetNumQuestLogEntries() or 0 do
+			local info = C_QuestLog.GetInfo(i)
+			if info and info.questID and info.questID > 0 and not info.isHeader then
+				inLog[info.questID] = true
+			end
+		end
+	elseif GetNumQuestLogEntries then
+		for i = 1, GetNumQuestLogEntries() or 0 do
+			local _, _, _, isHeader, _, _, _, questID = GetQuestLogTitle(i)
+			if not isHeader and questID then
+				inLog[questID] = true
+			end
+		end
+	end
+end
+ns.RefreshLog = RefreshLog
+
+local function Done(id)
+	if C_QuestLog and C_QuestLog.IsQuestFlaggedCompleted then
+		return C_QuestLog.IsQuestFlaggedCompleted(id)
+	end
+	return IsQuestFlaggedCompleted and IsQuestFlaggedCompleted(id)
+end
+
+local function Faction()
+	return UnitFactionGroup("player") == "Alliance" and "A" or "H"
+end
+
+-- Can this character ever take the quest (side, race, class)?
+local function Eligible(id)
+	local races = tonumber(Q(id, "requiredRaces")) or 0
+	if races ~= 0 then
+		local _, _, raceID = UnitRace("player")
+		local mine = raceID and bit.lshift(1, raceID - 1) or 0
+		if bit.band(races, mine) == 0 then
+			local masks = lib.Enum and lib.Enum.factionRaceMasks
+			local side = masks and masks[UnitFactionGroup("player")]
+			-- unknown race bit (custom race): fall back to the side's mask
+			if not (side and raceID and raceID > 11 and bit.band(races, side) ~= 0) then
+				return false
+			end
+		end
+	end
+	local classes = tonumber(Q(id, "requiredClasses")) or 0
+	if classes ~= 0 then
+		local _, _, classID = UnitClass("player")
+		if not classID or bit.band(classes, bit.lshift(1, classID - 1)) == 0 then
+			return false
+		end
+	end
+	for _, other in ipairs(Table(Q(id, "exclusiveTo")) or {}) do
+		if other ~= id and (Done(other) or inLog[other]) then
+			return false
+		end
+	end
+	return true
+end
+
+-- The first unmet prerequisite of a quest, or nil when all are met.
+local function Missing(id)
+	local group = Table(Q(id, "preQuestGroup"))
+	if group then
+		for _, pre in ipairs(group) do
+			if not Done(pre) then
+				return pre
+			end
+		end
+	end
+	local single = Table(Q(id, "preQuestSingle"))
+	if single and #single > 0 then
+		local fallback
+		for _, pre in ipairs(single) do
+			if Done(pre) then
+				return nil
+			end
+			if not fallback and Eligible(pre) then
+				fallback = pre
+			end
+		end
+		return fallback or single[1]
+	end
+end
+
+-- What to do for a quest:
+--   status = "done" | "inlog" | "hidden" (not for this character) | "level" | "chain" | "chainlog" | "available"
+--   pickup = the quest whose giver to visit (the quest itself, or the open step of its chain)
+function ns.Status(id)
+	if Done(id) then
+		return { status = "done" }
+	end
+	if inLog[id] then
+		return { status = "inlog" }
+	end
+	if not Eligible(id) then
+		return { status = "hidden" }
+	end
+	local level = UnitLevel("player")
+	local step, depth, seen = id, 0, {}
+	while depth < CHAIN_DEPTH do
+		local pre = Missing(step)
+		if not pre or seen[pre] then
+			break
+		end
+		seen[pre] = true
+		if inLog[pre] then
+			return { status = "chainlog", step = pre }
+		end
+		step, depth = pre, depth + 1
+	end
+	local need = tonumber(Q(step, "requiredLevel")) or 0
+	if need > level then
+		return { status = "level", level = need, step = step ~= id and step or nil }
+	end
+	if step ~= id then
+		return { status = "chain", step = step, pickup = step }
+	end
+	return { status = "available", pickup = id }
+end
+
+---------------------------------------------------------------------------------------------------------------------
+-- Quest givers
+---------------------------------------------------------------------------------------------------------------------
+
+local function Spots(entity, giverID)
+	local ok, spawns = pcall(entity.Get, giverID, "spawns")
+	local out = {}
+	for area, points in pairs(ok and Table(spawns) or {}) do
+		local map = type(area) == "number" and MapFor(area)
+		local inside = type(area) == "number" and ns.byArea[area] ~= nil
+		for _, p in ipairs(Table(points) or {}) do
+			local x, y = p[1], p[2]
+			if type(x) == "number" and type(y) == "number" and x >= 0 and x <= 100 and y >= 0 and y <= 100 then
+				out[#out + 1] = { map = map, x = x / 100, y = y / 100, inside = inside }
+			end
+		end
+	end
+	return out
+end
+
+-- Where to pick up a quest: { name, npc?, map, x, y } or { name, why = "inside" | "item" | "unknown" }
+function ns.Giver(id)
+	local starts = Table(Q(id, "startedBy")) or {}
+	local mine = Faction()
+	local best
+	for _, npc in ipairs(Table(starts[1]) or {}) do
+		local ok, values = pcall(lib.Npc.GetAll, npc, { "name", "friendlyToFaction" })
+		local name, friendly = values and values[1], values and values[2]
+		if ok and values and (friendly == nil or friendly == "AH" or friendly == mine or friendly == "") then
+			for _, s in ipairs(Spots(lib.Npc, npc)) do
+				if s.map and not s.inside then
+					return { name = name or ("NPC " .. npc), npc = npc, map = s.map, x = s.x, y = s.y }
+				end
+				best = best or { name = name or ("NPC " .. npc), why = s.inside and "inside" or "unknown" }
+			end
+		end
+	end
+	for _, obj in ipairs(Table(starts[2]) or {}) do
+		local ok, name = pcall(lib.Object.Get, obj, "name")
+		for _, s in ipairs(Spots(lib.Object, obj)) do
+			if s.map and not s.inside then
+				return { name = ok and name or ("Object " .. obj), map = s.map, x = s.x, y = s.y }
+			end
+			best = best or { name = ok and name or ("Object " .. obj), why = s.inside and "inside" or "unknown" }
+		end
+	end
+	local items = Table(starts[3])
+	if items and items[1] then
+		local ok, name = pcall(lib.Item.Get, items[1], "name")
+		return { name = ok and name or ("item " .. items[1]), why = "item" }
+	end
+	return best or { name = "?", why = "unknown" }
+end
+
+---------------------------------------------------------------------------------------------------------------------
+-- Route
+---------------------------------------------------------------------------------------------------------------------
+
+local function SPF()
+	local spf = rawget(_G, "ShortestPathForever")
+	return type(spf) == "table" and Table(spf.API) or nil
+end
+ns.SPF = SPF
+
+local function WorldPos(p)
+	if not (C_Map and C_Map.GetWorldPosFromMapPos and CreateVector2D) then
+		return
+	end
+	local continent, pos = C_Map.GetWorldPosFromMapPos(p.map, CreateVector2D(p.x, p.y))
+	if continent and pos then
+		return continent, pos:GetXY()
+	end
+end
+
+-- Seconds (Shortest Path's estimate) or a straight-line stand-in when it has no answer yet.
+local function Cost(api, a, b)
+	local ok, seconds = pcall(api.Estimate, a.map, a.x, a.y, b.map, b.x, b.y)
+	if ok and type(seconds) == "number" then
+		return seconds
+	end
+	local c1, x1, y1 = WorldPos(a)
+	local c2, x2, y2 = WorldPos(b)
+	if c1 and c2 and c1 == c2 then
+		return math.sqrt((x1 - x2) ^ 2 + (y1 - y2) ^ 2) / 7 -- roughly yards at run speed
+	end
+	return 1e6
+end
+
+local function Here()
+	local map = C_Map.GetBestMapForUnit("player")
+	local pos = map and C_Map.GetPlayerMapPosition(map, "player")
+	if pos then
+		local x, y = pos:GetXY()
+		return { map = map, x = x, y = y }
+	end
+end
+
+-- Nearest next stop, from where the player stands.
+local function Order(api, stops)
+	local from = Here()
+	if not from then
+		return stops
+	end
+	local left, out = {}, {}
+	for i, s in ipairs(stops) do
+		left[i] = s
+	end
+	while #left > 0 do
+		local bestI, bestC = 1, math.huge
+		for i, s in ipairs(left) do
+			local c = Cost(api, from, s)
+			if c < bestC then
+				bestI, bestC = i, c
+			end
+		end
+		from = table.remove(left, bestI)
+		out[#out + 1] = from
+	end
+	return out
+end
+
+-- Builds the pickup list for a dungeon: { stops = {...}, skipped = { {quest, why}, ... } }
+function ns.Plan(d)
+	RefreshLog()
+	local stops, byGiver, skipped = {}, {}, {}
+	for _, id in ipairs(d.quests) do
+		local st = ns.Status(id)
+		if st.pickup then
+			local g = ns.Giver(st.pickup)
+			local qname = Q(st.pickup, "name") or ("Quest " .. st.pickup)
+			if g.map then
+				local key = g.npc and ("n" .. g.npc) or string.format("%d:%.3f:%.3f", g.map, g.x, g.y)
+				local stop = byGiver[key]
+				if not stop then
+					stop = { map = g.map, x = g.x, y = g.y, npc = g.npc, giver = g.name, quests = {}, ids = {} }
+					byGiver[key] = stop
+					stops[#stops + 1] = stop
+				end
+				if not stop.ids[st.pickup] then
+					stop.ids[st.pickup] = true
+					stop.quests[#stop.quests + 1] = qname
+				end
+			else
+				skipped[#skipped + 1] = { name = qname, why = g.why, giver = g.name }
+			end
+		end
+	end
+	return { stops = stops, skipped = skipped }
+end
+
+function ns.Route(d, withEntrance)
+	local api = SPF()
+	if not api or type(api.NavigateRoute) ~= "function" then
+		Print("Shortest Path Forever is not loaded.")
+		return
+	end
+	if InCombatLockdown() then
+		Print("Can't plan a route in combat.")
+		return
+	end
+	local plan = ns.Plan(d)
+	local stops = Order(api, plan.stops)
+	local out = {}
+	for _, s in ipairs(stops) do
+		if #out >= MAX_STOPS then
+			break
+		end
+		out[#out + 1] = {
+			map = s.map,
+			x = s.x,
+			y = s.y,
+			npc = s.npc,
+			kind = "pickup",
+			title = s.giver,
+			tooltip = table.concat(s.quests, "\n"),
+		}
+	end
+	if withEntrance and d.entrance then
+		out[#out + 1] = {
+			map = d.entrance.map,
+			x = d.entrance.x,
+			y = d.entrance.y,
+			kind = "dungeon",
+			title = d.name,
+		}
+	end
+	if #out == 0 then
+		Print("Nothing to pick up for " .. d.name .. ".")
+		return
+	end
+	local ok, started = pcall(api.NavigateRoute, OWNER, out)
+	if ok and started then
+		Print(string.format("Routing %d stop(s) for %s.", #out, d.name))
+	else
+		Print("Shortest Path didn't take the route (still loading, journeys off, or no position). Try again in a moment.")
+	end
+	for _, s in ipairs(plan.skipped) do
+		local why = s.why == "item" and ("starts from " .. s.giver)
+			or s.why == "inside" and ("pick up inside the dungeon from " .. s.giver)
+			or "no known pickup spot"
+		Print(string.format("  %s: %s", s.name, why))
+	end
+end
+
+function ns.Cancel()
+	local api = SPF()
+	if api and api.Cancel then
+		pcall(api.Cancel, OWNER)
+	end
+end
+
+-- The dungeon the player is in or standing at, by zone text, for /dqr with no argument.
+function ns.Find(text)
+	if not ns.dungeons then
+		return
+	end
+	text = text and text:lower()
+	if text and text ~= "" then
+		for _, d in ipairs(ns.dungeons) do
+			if d.name:lower() == text then
+				return d
+			end
+		end
+		for _, d in ipairs(ns.dungeons) do
+			if d.name:lower():find(text, 1, true) then
+				return d
+			end
+		end
+	end
+end
