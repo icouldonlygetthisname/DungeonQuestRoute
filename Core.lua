@@ -416,23 +416,64 @@ local function GameObjectives(id)
 	return ok and Table(list) or {}
 end
 
--- Is the objective named `name` done, by the game's objective lines? nil when no line names it.
-local function Finished(lines, name)
-	if type(name) ~= "string" or name == "" then
-		return nil
+-- Matches QuestieDB's objectives to the game's objective lines, in three passes:
+--   1. a name that only one line contains;
+--   2. the next line of the same kind ("monster", "object", "item", "event"), in order;
+--   3. the next unmatched line, in order.
+-- Forever's pylons are all "Shen'dralar Pylon" in QuestieDB while the lines say "Western/Eastern pylon found",
+-- so names alone can't tell them apart. Each entry gets .line (the game line) or none.
+local function Match(entries, lines)
+	local used = {}
+	for _, e in ipairs(entries) do
+		if type(e.name) == "string" and e.name ~= "" then
+			local lower, hits, hit = e.name:lower(), 0, nil
+			for i, line in ipairs(lines) do
+				if type(line.text) == "string" and line.text:lower():find(lower, 1, true) then
+					hits, hit = hits + 1, hit or i
+				end
+			end
+			if hits == 1 and not used[hit] then
+				used[hit], e.line = true, lines[hit]
+			end
+		end
 	end
-	local lower = name:lower()
-	for _, line in ipairs(lines) do
-		if type(line.text) == "string" and line.text:lower():find(lower, 1, true) then
-			return line.finished and true or false
+	for _, e in ipairs(entries) do
+		if not e.line then
+			for i, line in ipairs(lines) do
+				if not used[i] and line.type == e.kind then
+					used[i], e.line = true, line
+					break
+				end
+			end
+		end
+	end
+	for _, e in ipairs(entries) do
+		if not e.line then
+			for i, line in ipairs(lines) do
+				if not used[i] then
+					used[i], e.line = true, line
+					break
+				end
+			end
 		end
 	end
 end
 
-local function AddSpots(into, entity, giverID, label)
+local function AddSpots(into, entity, giverID)
 	for _, s in ipairs(Spots(entity, giverID)) do
 		if s.map then
-			into[#into + 1] = { map = s.map, x = s.x, y = s.y, name = label }
+			into[#into + 1] = { map = s.map, x = s.x, y = s.y }
+		end
+	end
+end
+
+local function AddPoints(into, byArea)
+	for area, points in pairs(Table(byArea) or {}) do
+		local map = type(area) == "number" and MapFor(area)
+		for _, p in ipairs(map and Table(points) or {}) do
+			if type(p[1]) == "number" and type(p[2]) == "number" and p[1] >= 0 and p[2] >= 0 then
+				into[#into + 1] = { map = map, x = p[1] / 100, y = p[2] / 100 }
+			end
 		end
 	end
 end
@@ -442,86 +483,86 @@ local function Named(entity, id)
 	return ok and type(name) == "string" and name or nil
 end
 
--- The nearest place to work on an unfinished objective of a quest in the log, from QuestieDB:
--- creatures to kill, objects to use, item drop sources, exploration spots. nil when none is known.
-local function ObjectiveSpot(id)
-	local lines = GameObjectives(id)
-	local spots = {}
+-- QuestieDB's objectives of a quest, in its order, each with its spots: { {name, kind, spots}, ... }
+local function Objectives(id)
+	local entries = {}
 	local obj = Table(Q(id, "objectives")) or {}
 	for _, row in ipairs(Table(obj[1]) or {}) do -- creatures
 		local npc = Table(row) and row[1]
-		local name = npc and Named(lib.Npc, npc)
-		if npc and not Finished(lines, row[2] or name) then
-			AddSpots(spots, lib.Npc, npc, name)
+		if npc then
+			local e = { name = row[2] or Named(lib.Npc, npc), kind = "monster", spots = {} }
+			AddSpots(e.spots, lib.Npc, npc)
+			entries[#entries + 1] = e
 		end
 	end
 	for _, row in ipairs(Table(obj[2]) or {}) do -- objects
 		local o = Table(row) and row[1]
-		local name = o and Named(lib.Object, o)
-		if o and not Finished(lines, row[2] or name) then
-			AddSpots(spots, lib.Object, o, row[2] or name)
+		if o then
+			local e = { name = row[2] or Named(lib.Object, o), kind = "object", spots = {} }
+			AddSpots(e.spots, lib.Object, o)
+			entries[#entries + 1] = e
 		end
 	end
 	for _, row in ipairs(Table(obj[3]) or {}) do -- items: where they drop
 		local item = Table(row) and row[1]
-		local name = item and Named(lib.Item, item)
-		if item and not Finished(lines, row[2] or name) then
+		if item then
+			local e = { name = row[2] or Named(lib.Item, item), kind = "item", spots = {} }
 			local ok, drops = pcall(lib.Item.GetAll, item, { "npcDrops", "objectDrops" })
 			if ok and drops then
 				for _, npc in ipairs(Table(drops[1]) or {}) do
-					AddSpots(spots, lib.Npc, npc, name)
+					AddSpots(e.spots, lib.Npc, npc)
 				end
 				for _, o in ipairs(Table(drops[2]) or {}) do
-					AddSpots(spots, lib.Object, o, name)
+					AddSpots(e.spots, lib.Object, o)
 				end
 			end
+			entries[#entries + 1] = e
 		end
 	end
 	for _, row in ipairs(Table(obj[5]) or {}) do -- kill credit: { {npcIDs}, baseNpc, text }
 		local npcs = Table(row) and Table(row[1])
-		if npcs and not Finished(lines, row[3] or Named(lib.Npc, row[2] or 0)) then
+		if npcs then
+			local e = { name = row[3] or Named(lib.Npc, row[2] or 0), kind = "monster", spots = {} }
 			for _, npc in ipairs(npcs) do
-				AddSpots(spots, lib.Npc, npc, row[3] or Named(lib.Npc, npc))
+				AddSpots(e.spots, lib.Npc, npc)
 			end
+			entries[#entries + 1] = e
 		end
 	end
 	local trigger = Table(Q(id, "triggerEnd"))
-	if trigger and not Finished(lines, trigger[1]) then
-		for area, points in pairs(Table(trigger[2]) or {}) do
-			local map = type(area) == "number" and MapFor(area)
-			for _, p in ipairs(map and Table(points) or {}) do
-				if type(p[1]) == "number" and type(p[2]) == "number" and p[1] >= 0 and p[2] >= 0 then
-					spots[#spots + 1] = { map = map, x = p[1] / 100, y = p[2] / 100, name = trigger[1] }
-				end
-			end
-		end
+	if trigger then
+		local e = { name = trigger[1], kind = "event", spots = {} }
+		AddPoints(e.spots, trigger[2])
+		entries[#entries + 1] = e
 	end
 	for _, row in ipairs(Table(Q(id, "extraObjectives")) or {}) do
-		if Table(row) and Table(row[1]) and not Finished(lines, row[3]) then
-			for area, points in pairs(row[1]) do
-				local map = type(area) == "number" and MapFor(area)
-				for _, p in ipairs(map and Table(points) or {}) do
-					if type(p[1]) == "number" and type(p[2]) == "number" and p[1] >= 0 and p[2] >= 0 then
-						spots[#spots + 1] = { map = map, x = p[1] / 100, y = p[2] / 100, name = row[3] }
-					end
+		if Table(row) and Table(row[1]) then
+			local e = { name = row[3], kind = "event", spots = {} }
+			AddPoints(e.spots, row[1])
+			entries[#entries + 1] = e
+		end
+	end
+	return entries
+end
+
+-- The nearest place to work on an unfinished objective of a quest in the log. nil when none is known.
+local function ObjectiveSpot(id)
+	local entries = Objectives(id)
+	Match(entries, GameObjectives(id))
+	local here = ns.Here()
+	local best, bestD
+	for _, e in ipairs(entries) do
+		if not (e.line and e.line.finished) then
+			for _, s in ipairs(e.spots) do
+				local d = here and Dist2(here, s) or 0
+				if not bestD or d < bestD then
+					local label = e.line and type(e.line.text) == "string" and e.line.text ~= "" and e.line.text or e.name
+					best, bestD = { name = label or "objective", map = s.map, x = s.x, y = s.y, objective = true }, d
 				end
 			end
 		end
 	end
-	if not spots[1] then
-		return nil
-	end
-	local here = ns.Here()
-	local best, bestD = spots[1], math.huge
-	if here then
-		for _, s in ipairs(spots) do
-			local d = Dist2(here, s)
-			if d < bestD then
-				best, bestD = s, d
-			end
-		end
-	end
-	return { name = best.name or "objective", map = best.map, x = best.x, y = best.y, objective = true }
+	return best
 end
 
 function ns.Next(id)
@@ -646,7 +687,7 @@ function ns.Plan(dungeons, skip)
 					local stop = byGiver[key]
 					if not stop then
 						stop = {
-							map = n.map, x = n.x, y = n.y, npc = n.npc, quests = {},
+							map = n.map, x = n.x, y = n.y, npc = n.npc, quests = {}, chain = true,
 							giver = n.objective and (qname .. ": " .. n.name) or n.npc and n.name or (qname .. (n.complete and " (turn in)" or "")),
 						}
 						byGiver[key] = stop
@@ -698,7 +739,19 @@ function ns.Route(dungeons, withEntrance, skip, quiet)
 	end
 	local names = table.concat(nameList, ", ")
 	local plan = ns.Plan(dungeons, skip)
-	local stops = Order(api, plan.stops)
+	-- chains already under way first (finish what is in the log), then new pickups from where that ends
+	local first, rest = {}, {}
+	for _, s in ipairs(plan.stops) do
+		if s.chain then
+			first[#first + 1] = s
+		else
+			rest[#rest + 1] = s
+		end
+	end
+	local stops = Order(api, first)
+	for _, s in ipairs(Order(api, rest, stops[#stops])) do
+		stops[#stops + 1] = s
+	end
 	local out = {}
 	for _, s in ipairs(stops) do
 		if #out >= MAX_STOPS then

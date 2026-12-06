@@ -337,6 +337,28 @@ SlashCmdList.DUNGEONQUESTROUTE = function(msg)
 	if msg == "stop" then
 		return ns.Cancel()
 	end
+	if msg == "plan" then
+		-- what Route would send, without sending it
+		ns.Load(function()
+			local list = TickedList and #TickedList() > 0 and TickedList() or { selected or ns.Find(GetRealZoneText()) }
+			if not list[1] then
+				return ns.Print("Pick a dungeon in /dqr first.")
+			end
+			local plan = ns.Plan(list, Skip())
+			for i, s in ipairs(plan.stops) do
+				local info = C_Map.GetMapInfo(s.map)
+				ns.Print(string.format("%d. %s%s - %s %.1f, %.1f - %s", i, s.chain and "[chain] " or "", s.giver,
+					info and info.name or s.map, s.x * 100, s.y * 100, table.concat(s.quests, "; ")))
+			end
+			for _, s in ipairs(plan.skipped) do
+				ns.Print("  not routed: " .. s.name .. " (" .. tostring(s.why) .. ")")
+			end
+			if not plan.stops[1] then
+				ns.Print("No stops.")
+			end
+		end)
+		return
+	end
 	if msg:sub(1, 6) == "route " or msg == "route" then
 		local name = strtrim(msg:sub(7))
 		ns.Load(function()
