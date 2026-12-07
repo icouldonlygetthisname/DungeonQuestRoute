@@ -1433,3 +1433,95 @@ function ns.WantedForLooks(id)
 	local new, _, unknown = ns.Looks(id)
 	return new > 0 or unknown > 0
 end
+
+-- Continue after /reload or logging out (off unless DB.resume is ticked). The route is remembered at logout only while
+-- Shortest Path is still following it, and taken up again only while RestedXP and Zygor are shut (not loaded, or
+-- their guide window hidden), so it never takes Shortest Path from a guide.
+local function Shown(name)
+	local f = rawget(_G, name)
+	return type(f) == "table" and f.IsShown and f:IsShown()
+end
+
+function ns.GuidesShut()
+	return not Shown("RXPFrame") and not Shown("ZygorGuidesViewerFrame")
+end
+
+local function Resume(tries)
+	local db = DungeonQuestRouteDB
+	local last = db and db.resume and db.lastRoute
+	if not last or ns.active then
+		return
+	end
+	if not ns.GuidesShut() then
+		Print("Not continuing your route: RestedXP or Zygor is open. /dqr to route again.")
+		return
+	end
+	local api = SPF()
+	if not (api and api.NavigateRoute) or InCombatLockdown() then
+		if tries > 0 then
+			C_Timer.After(10, function()
+				Resume(tries - 1)
+			end)
+		end
+		return
+	end
+	local want, list = {}, {}
+	for _, name in ipairs(last.dungeons or {}) do
+		want[name] = true
+	end
+	for _, d in ipairs(ns.dungeons or {}) do
+		if want[d.name] then
+			list[#list + 1] = d
+		end
+	end
+	if #list == 0 then
+		return
+	end
+	Print("Continuing your route.")
+	ns.Route(list, last.withEntrance, db.skip or {}, true)
+end
+
+local session = CreateFrame("Frame")
+session:RegisterEvent("PLAYER_LOGOUT") -- /reload too
+session:RegisterEvent("PLAYER_ENTERING_WORLD")
+session:SetScript("OnEvent", function(self, event, isLogin, isReload)
+	local db = DungeonQuestRouteDB
+	if not db then
+		return
+	end
+	if event == "PLAYER_LOGOUT" then
+		db.lastRoute = nil
+		local a1 = ns.active
+		local api = SPF()
+		if a1 and api and api.CurrentStop then
+			local ok, current = pcall(api.CurrentStop, OWNER)
+			if ok and type(current) == "number" then
+				local names = {}
+				for _, d in ipairs(a1.dungeons) do
+					names[#names + 1] = d.name
+				end
+				db.lastRoute = { dungeons = names, withEntrance = a1.withEntrance }
+			end
+		end
+		return
+	end
+	if not (isLogin or isReload) then
+		return
+	end
+	self:UnregisterEvent("PLAYER_ENTERING_WORLD")
+	if db.resume and db.lastRoute then
+		-- after the quest list is read (AutoQuest starts that 5s in) and the guides have opened their windows
+		-- (polled: a callback to ns.Load would take the place of the window's own)
+		local waited = 0
+		local function Wait()
+			if ns.state == "ready" then
+				return Resume(3)
+			end
+			waited = waited + 2
+			if waited < 90 and (ns.state == nil or ns.state == "loading") then
+				C_Timer.After(2, Wait)
+			end
+		end
+		C_Timer.After(8, Wait)
+	end
+end)
