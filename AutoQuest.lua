@@ -7,8 +7,16 @@ local function On()
 	return DungeonQuestRouteDB and DungeonQuestRouteDB.autoQuest ~= false and not IsShiftKeyDown()
 end
 
-local function Ours(id, title)
-	return ns.Relevant(id, title)
+-- How far above your level a quest may be and still be taken for you (Rot and Regret, level 49, is a Maraudon
+-- run in the middle of a level 43 chain: that's your call, not the addon's).
+local MAX_ABOVE = 5
+
+local function Ours(id, title, taking)
+	if not ns.Relevant(id, title) then
+		return false
+	end
+	local level = type(id) == "number" and id > 0 and tonumber(ns.Q(id, "questLevel"))
+	return not (taking and level and level > UnitLevel("player") + MAX_ABOVE)
 end
 
 local f = CreateFrame("Frame")
@@ -25,7 +33,7 @@ local function Gossip()
 		end
 	end
 	for _, q in ipairs(G.GetAvailableQuests and G.GetAvailableQuests() or {}) do
-		if Ours(q.questID, q.title) then
+		if Ours(q.questID, q.title, true) then
 			return G.SelectAvailableQuest(q.questID)
 		end
 	end
@@ -45,7 +53,7 @@ local function Greeting()
 	for i = 1, GetNumAvailableQuests and GetNumAvailableQuests() or 0 do
 		local id = GetAvailableQuestInfo and select(5, GetAvailableQuestInfo(i))
 		local title = GetAvailableTitle and GetAvailableTitle(i)
-		if Ours(id, title) then
+		if Ours(id, title, true) then
 			---@diagnostic disable-next-line: redundant-parameter
 			return SelectAvailableQuest(i)
 		end
@@ -77,7 +85,7 @@ f:SetScript("OnEvent", function(self, event)
 	elseif event == "QUEST_GREETING" then
 		Greeting()
 	elseif event == "QUEST_DETAIL" then
-		if Ours(id, title) then
+		if Ours(id, title, true) then
 			AcceptQuest()
 		end
 	elseif event == "QUEST_PROGRESS" then

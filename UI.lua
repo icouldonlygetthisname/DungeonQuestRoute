@@ -14,6 +14,7 @@ local COLORS = {
 	inlog = "|cff33ff33", -- green: have it
 	done = "|cff888888",
 	level = "|cffff4444",
+	otherdungeon = "|cffff4444", -- red: the chain goes through another dungeon's quest
 }
 
 local function Skip()
@@ -47,6 +48,9 @@ local function StatusText(id, st)
 		tail = "in log"
 	elseif st.status == "done" then
 		tail = "done"
+	elseif st.status == "otherdungeon" then
+		tail = "needs " .. (Q(st.step, "name") or st.step) .. " in " .. st.dungeon .. " first"
+			.. (st.level and (" (level " .. st.level .. ")") or "") .. (st.inlog and ", in your log" or "")
 	elseif st.status == "level" then
 		tail = "needs level " .. st.level .. (st.step and (" (" .. (Q(st.step, "name") or st.step) .. ")") or "")
 	end

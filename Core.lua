@@ -6,7 +6,7 @@ local ADDON, ns = ...
 local CONTRACT = 2
 local OWNER = "DungeonQuestRoute"
 local MAX_STOPS = 60
-local CHAIN_DEPTH = 10
+local CHAIN_DEPTH = 20
 
 local lib, zone
 ns.dungeons = nil -- list of { name, areas = {areaID=true}, entrance = {map,x,y}?, quests = {questID,...}, minLevel }
@@ -300,6 +300,8 @@ function ns.Status(id)
 		return { status = "hidden" }
 	end
 	local level = UnitLevel("player")
+	local zone = Q(id, "zoneOrSort")
+	local home = ns.byArea and type(zone) == "number" and ns.byArea[zone]
 	local step, depth, seen = id, 0, {}
 	while depth < CHAIN_DEPTH do
 		local pre = Missing(step)
@@ -307,6 +309,19 @@ function ns.Status(id)
 			break
 		end
 		seen[pre] = true
+		-- a step that is another dungeon's quest (Rot and Regret, Maraudon, before Agamaggan's Blood) is a dungeon
+		-- run of its own: the chain stops there and nothing is routed
+		local preZone = Q(pre, "zoneOrSort")
+		local other = ns.byArea and type(preZone) == "number" and ns.byArea[preZone]
+		if other and other ~= home then
+			return {
+				status = "otherdungeon",
+				step = pre,
+				dungeon = other.name,
+				level = tonumber(Q(pre, "questLevel")),
+				inlog = inLog[pre] or nil,
+			}
+		end
 		if inLog[pre] then
 			return { status = "chainlog", step = pre }
 		end
