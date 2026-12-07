@@ -1165,11 +1165,7 @@ local function Replan()
 			end
 			local recent = ok and type(at) == "number" and GetTime() - at < 10
 			if not (recent and (reason == "replaced" or reason == "arrived")) then
-				-- Cleared by the player: forget it. Replaced earlier (a guide took over on a boat): keep it, so the
-				-- next zone change can take it back.
-				if reason ~= "replaced" then
-					ns.active = nil
-				end
+				ns.active = nil
 				return
 			end
 		end
@@ -1185,14 +1181,24 @@ replan:RegisterEvent("BAG_UPDATE_DELAYED") -- required items (mana crystals) are
 replan:RegisterEvent("PLAYER_ENTERING_WORLD") -- off a boat or zeppelin with a loading screen
 replan:RegisterEvent("ZONE_CHANGED_NEW_AREA") -- and without one
 
--- After a boat, zeppelin or portal: RestedXP moves to its next step when you arrive (or board), Shortest Path follows
--- it and our route is gone. Take it back if a guide replaced it during the ride; leave it if the player cleared it.
-local RIDE = 240 -- the longest boat ride, with waiting at the dock
+-- After a boat, zeppelin or portal: RestedXP moves to its next step when you arrive, Shortest Path follows it and our
+-- route is gone. Take it back only if ours was still the route being followed when you arrived and a guide replaced
+-- it after that. If a guide (or the player) had already taken over before, the route is theirs: leave it.
 local arriving
 local function Arrived()
 	if arriving or not ns.active then
 		return
 	end
+	local api = SPF()
+	local ok, current = false, nil
+	if api and api.CurrentStop then
+		ok, current = pcall(api.CurrentStop, OWNER)
+	end
+	if not (ok and type(current) == "number") then
+		ns.active = nil -- not ours on arrival: don't hijack whatever is being followed
+		return
+	end
+	local arrivedAt = GetTime()
 	arriving = true
 	C_Timer.After(15, function()
 		arriving = nil
@@ -1203,19 +1209,19 @@ local function Arrived()
 		if not a1 or InCombatLockdown() then
 			return
 		end
-		local api = SPF()
-		if not (api and api.CurrentStop and api.Ended) then
+		local api2 = SPF()
+		if not (api2 and api2.CurrentStop and api2.Ended) then
 			return
 		end
-		local ok, current = pcall(api.CurrentStop, OWNER)
-		if ok and type(current) == "number" then
+		local ok1, now = pcall(api2.CurrentStop, OWNER)
+		if ok1 and type(now) == "number" then
 			return -- still ours
 		end
-		local ok2, reason, at = pcall(api.Ended, OWNER)
-		if ok2 and (reason == "replaced" or reason == "arrived") and type(at) == "number" and GetTime() - at < RIDE then
+		local ok2, reason, at = pcall(api2.Ended, OWNER)
+		if ok2 and reason == "replaced" and type(at) == "number" and at >= arrivedAt then
 			ns.Route(a1.dungeons, a1.withEntrance, a1.skip, true)
-		elseif not (ok2 and reason == "replaced") then
-			ns.active = nil
+		else
+			ns.active = nil -- cleared by the player, or finished
 		end
 	end
 	C_Timer.After(4, Check)
