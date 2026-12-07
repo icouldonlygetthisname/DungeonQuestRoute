@@ -140,7 +140,25 @@ local function ShowQuests()
 	for i, row in ipairs(rows) do
 		local r = QuestRow(i)
 		r.id = row.id
-		r.text:SetText(StatusText(row.id, row.st))
+		local text = StatusText(row.id, row.st)
+		local looks
+		if ns.TransmogRun() then
+			if not ns.rewards then
+				looks = "|cff888888(reading rewards...)|r"
+			else
+				local new, total, unknown = ns.Looks(row.id)
+				if new > 0 then
+					looks = string.format("|cffa335ee+%d new look%s|r", new, new == 1 and "" or "s")
+				elseif unknown > 0 then
+					looks = "|cff888888(looks loading)|r"
+				elseif total > 0 then
+					looks = "|cff888888looks collected|r"
+				else
+					looks = "|cff888888no gear|r"
+				end
+			end
+		end
+		r.text:SetText(looks and (looks .. " " .. text) or text)
 		-- hover: the step's directions in full
 		r.tipLines = nil
 		if row.st.status == "chainlog" then
@@ -165,6 +183,17 @@ local function ShowQuests()
 				for _, t in ipairs(g.tips or {}) do
 					r.tipLines[#r.tipLines + 1] = t
 				end
+			end
+		end
+		if ns.TransmogRun() and ns.rewards and ns.rewards[row.id] then
+			local _, _, _, list = ns.Looks(row.id)
+			r.tipLines = r.tipLines or { ns.Q(row.id, "name") or ("Quest " .. row.id) }
+			r.tipLines[#r.tipLines + 1] = " "
+			r.tipLines[#r.tipLines + 1] = "Rewards:"
+			for _, it in ipairs(list) do
+				local name = (C_Item and C_Item.GetItemNameByID and C_Item.GetItemNameByID(it.item)) or ("item " .. it.item)
+				local mark = it.collected == false and "|cffa335ee new look|r" or it.collected and "|cff888888 collected|r" or ""
+				r.tipLines[#r.tipLines + 1] = name .. mark
 			end
 		end
 		-- a tick box only where there is a giver to route to
@@ -228,7 +257,19 @@ local function BuildDungeonList()
 		end
 		b.dungeon = d
 		b.check:SetChecked(ticked[d.name] == true)
-		b.text:SetText(string.format("|cffaaaaaa%2d|r  %s", d.minLevel or 0, d.name))
+		local count = ""
+		if ns.TransmogRun() and ns.rewards then
+			if i == 1 then ns.RefreshLog() end
+			local n = 0
+			for _, q in ipairs(d.quests) do
+				local st = ns.Status(q)
+				if st.status ~= "done" and st.status ~= "hidden" and ns.Looks(q) > 0 then
+					n = n + 1
+				end
+			end
+			count = n > 0 and string.format("  |cffa335ee(%d)|r", n) or "  |cff888888(-)|r"
+		end
+		b.text:SetText(string.format("|cffaaaaaa%2d|r  %s%s", d.minLevel or 0, d.name, count))
 		b:Show()
 	end
 	frame.listChild:SetHeight(math.max(1, #(ns.dungeons or {}) * ROW_H))
@@ -261,6 +302,26 @@ local function Create()
 	local hint = frame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
 	hint:SetPoint("TOPLEFT", 14, -30)
 	hint:SetText("Tick dungeons to route together. Click a name to see its quests.")
+
+	local tmog = CreateFrame("CheckButton", nil, frame, "UICheckButtonTemplate")
+	tmog:SetSize(22, 22)
+	tmog:SetPoint("TOPRIGHT", -120, -26)
+	tmog:SetChecked(ns.TransmogRun())
+	tmog:SetScript("OnClick", function(self)
+		DungeonQuestRouteDB.transmog = self:GetChecked() and true or false
+		BuildDungeonList()
+		ShowQuests()
+	end)
+	tmog:SetScript("OnEnter", function(self)
+		GameTooltip:SetOwner(self, "ANCHOR_TOP")
+		GameTooltip:AddLine("Transmog run")
+		GameTooltip:AddLine("For coming back overleveled: shows which quest rewards are looks you haven't collected, routes only quests with something new, follows chains through other dungeons (stopping at their entrance) and auto-accepts quests of any level.", 1, 1, 1, true)
+		GameTooltip:Show()
+	end)
+	tmog:SetScript("OnLeave", GameTooltip_Hide)
+	local tmogLabel = tmog:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	tmogLabel:SetPoint("LEFT", tmog, "RIGHT", 2, 0)
+	tmogLabel:SetText("|cffa335eeTransmog run|r")
 
 	local list
 	list, frame.listChild = Scroll(frame, LIST_W, LIST_H)
@@ -344,6 +405,12 @@ local function Create()
 		end
 	end)
 	dungeonRows, questRows = {}, {}
+	ns.onRewards = function()
+		if frame:IsShown() and ns.dungeons then
+			BuildDungeonList()
+			ShowQuests()
+		end
+	end
 end
 
 local function Open(arg)

@@ -172,6 +172,7 @@ function ns.Load(onDone)
 				end)
 				ns.dungeons = keep
 				ns.state = "ready"
+				ns.ScanRewards()
 				local cb = ns.onLoaded
 				ns.onLoaded = nil
 				if cb then
@@ -313,7 +314,7 @@ function ns.Status(id)
 		-- run of its own: the chain stops there and nothing is routed
 		local preZone = Q(pre, "zoneOrSort")
 		local other = ns.byArea and type(preZone) == "number" and ns.byArea[preZone]
-		if other and other ~= home then
+		if other and other ~= home and not ns.TransmogRun() then
 			return {
 				status = "otherdungeon",
 				step = pre,
@@ -856,6 +857,13 @@ function ns.Next(id)
 	if spot then
 		return spot
 	end
+	-- the quest is done inside a dungeon (Rot and Regret, Maraudon): its entrance, held until the objective is done
+	local zone = Q(id, "zoneOrSort")
+	local inside = ns.byArea and type(zone) == "number" and ns.byArea[zone]
+	if inside and inside.entrance then
+		local e = inside.entrance
+		return { name = "Enter " .. inside.name, map = e.map, x = e.x, y = e.y, objective = true }
+	end
 	local turnIns = TurnInSpots(id)
 	for _, m in ipairs(GameMarkers(id)) do
 		local atTurnIn = false
@@ -948,7 +956,8 @@ function ns.Plan(dungeons, skip)
 	for _, d in ipairs(dungeons) do
 		for _, id in ipairs(d.quests) do
 			local st = ns.Status(id)
-			if st.status == "chainlog" and not skip[id] and not seen[st.step] then
+			local wanted = ns.WantedForLooks(id) -- a transmog run leaves out quests with nothing new to collect
+			if st.status == "chainlog" and wanted and not skip[id] and not seen[st.step] then
 				-- an earlier step of the chain is in the log: finish it (objective or turn-in)
 				seen[st.step] = true
 				chain[st.step] = true
@@ -969,7 +978,7 @@ function ns.Plan(dungeons, skip)
 				else
 					skipped[#skipped + 1] = { name = qname, why = "objective", giver = qname }
 				end
-			elseif st.pickup and not skip[id] and not seen[st.pickup] then
+			elseif st.pickup and wanted and not skip[id] and not seen[st.pickup] then
 				if st.status == "chain" then
 					chain[st.pickup] = true
 				end
@@ -1260,4 +1269,114 @@ function ns.Relevant(id, title)
 		return relevant[id] == true
 	end
 	return type(title) == "string" and relevantNames[title] == true
+end
+
+---------------------------------------------------------------------------------------------------------------------
+-- Transmog run: quest rewards and whether their looks are collected
+---------------------------------------------------------------------------------------------------------------------
+
+function ns.TransmogRun()
+	return DungeonQuestRouteDB and DungeonQuestRouteDB.transmog == true
+end
+
+-- questID -> { itemID, ... } for every dungeon quest, from QuestieDB's item questRewards; read in the background.
+ns.rewards = nil
+local rewardScanner
+function ns.ScanRewards()
+	if ns.rewards or rewardScanner or not (lib and lib.Item) then
+		return
+	end
+	local want = {}
+	for _, d in ipairs(ns.dungeons or {}) do
+		for _, q in ipairs(d.quests) do
+			want[q] = true
+		end
+	end
+	local ok, ids = pcall(lib.Item.GetAllIds)
+	if not ok or type(ids) ~= "table" then
+		return
+	end
+	local rewards, i = {}, 0
+	rewardScanner = CreateFrame("Frame")
+	rewardScanner:SetScript("OnUpdate", function(self)
+		local stop = debugprofilestop() + 4
+		while debugprofilestop() < stop do
+			i = i + 1
+			local item = ids[i]
+			if not item then
+				self:SetScript("OnUpdate", nil)
+				ns.rewards = rewards
+				if ns.onRewards then
+					ns.onRewards()
+				end
+				return
+			end
+			local got, quests = pcall(lib.Item.Get, item, "questRewards")
+			for _, q in ipairs(got and Table(quests) or {}) do
+				if want[q] then
+					rewards[q] = rewards[q] or {}
+					rewards[q][#rewards[q] + 1] = item
+				end
+			end
+		end
+	end)
+end
+
+-- true: this look is collected (by any item), false: not yet, nil: not an appearance / can't tell yet.
+function ns.LookCollected(item)
+	local T = C_TransmogCollection
+	if not (T and T.GetItemInfo) then
+		return nil
+	end
+	local _, sourceID = T.GetItemInfo(item)
+	if not sourceID then
+		if C_Item and C_Item.RequestLoadItemDataByID then
+			C_Item.RequestLoadItemDataByID(item) -- may just not be cached yet
+		end
+		return nil
+	end
+	if T.PlayerHasTransmogItemModifiedAppearance and T.PlayerHasTransmogItemModifiedAppearance(sourceID) then
+		return true
+	end
+	local info = T.GetSourceInfo and T.GetSourceInfo(sourceID)
+	if info and info.isCollected then
+		return true
+	end
+	if info and info.visualID and T.GetAllAppearanceSources then
+		for _, other in ipairs(T.GetAllAppearanceSources(info.visualID) or {}) do
+			local o = T.GetSourceInfo(other)
+			if o and o.isCollected then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+-- A quest's reward looks: new (not collected), total (with a look), unknown (not answerable yet), and the items.
+function ns.Looks(id)
+	local items = ns.rewards and ns.rewards[id]
+	local new, total, unknown, list = 0, 0, 0, {}
+	for _, item in ipairs(items or {}) do
+		local c = ns.LookCollected(item)
+		if c == nil then
+			unknown = unknown + 1
+		else
+			total = total + 1
+			if not c then
+				new = new + 1
+			end
+		end
+		list[#list + 1] = { item = item, collected = c }
+	end
+	return new, total, unknown, list
+end
+
+-- In a transmog run, is this dungeon quest still worth doing? Everything counts until the rewards are known.
+function ns.WantedForLooks(id)
+	if not ns.TransmogRun() or not ns.rewards then
+		return true
+	end
+	local new, _, unknown = ns.Looks(id)
+	return new > 0 or unknown > 0
 end

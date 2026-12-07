@@ -16,7 +16,8 @@ local function Ours(id, title, taking)
 		return false
 	end
 	local level = type(id) == "number" and id > 0 and tonumber(ns.Q(id, "questLevel"))
-	return not (taking and level and level > UnitLevel("player") + MAX_ABOVE)
+	-- a transmog run is for coming back overleveled: every level is fine then
+	return not (taking and level and not ns.TransmogRun() and level > UnitLevel("player") + MAX_ABOVE)
 end
 
 local f = CreateFrame("Frame")
@@ -99,6 +100,14 @@ f:SetScript("OnEvent", function(self, event)
 				GetQuestReward(choices)
 			else
 				ns.Print("Pick your reward for " .. (title or "this quest") .. ".")
+				-- say which choices are looks you haven't collected yet
+				for i = 1, choices do
+					local link = GetQuestItemLink and GetQuestItemLink("choice", i)
+					local item = link and tonumber(link:match("item:(%d+)"))
+					if item and ns.LookCollected(item) == false then
+						ns.Print("  new look: " .. link)
+					end
+				end
 			end
 		end
 	end
